@@ -25,23 +25,26 @@ if (DATABASE_URL) {
 	dbUrl = `postgres://${POSTGRES_USER}:${encodeURIComponent(
 		password,
 	)}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}`;
-} else {
-	if (process.env.NODE_ENV !== "test") {
-		console.warn(`
-		⚠️  [DEPRECATED DATABASE CONFIG]
-		You are using the legacy hardcoded database credentials.
-		This mode WILL BE REMOVED in a future release.
-		
-		Please migrate to Docker Secrets using POSTGRES_PASSWORD_FILE.
-		Please execute this command in your server: curl -sSL https://dokploy.com/security/0.26.6.sh | bash
-		`);
-	}
+} else if (process.env.NODE_ENV === "production") {
+	// No bundled database any more: fail fast instead of pointing at a
+	// dokploy-postgres container that does not exist.
+	console.error(`
+❌ [DATABASE CONFIG] DATABASE_URL is not set.
 
-	if (process.env.NODE_ENV === "production") {
-		dbUrl =
-			"postgres://dokploy:amukds4wi9001583845717ad2@dokploy-postgres:5432/dokploy";
-	} else {
-		dbUrl =
-			"postgres://dokploy:amukds4wi9001583845717ad2@localhost:5432/dokploy";
-	}
+The bundled Postgres was removed; the dashboard needs your own database.
+Set POSTGRES_URL in .env, for example:
+
+	POSTGRES_URL=postgres://user:password@db-host:5432/dokploy
+
+Then restart: sudo ./scripts/install.sh --no-build
+`);
+	process.exit(1);
+} else {
+	console.warn(`
+	⚠️  [DEPRECATED DATABASE CONFIG]
+	No DATABASE_URL or POSTGRES_PASSWORD_FILE set; falling back to a local
+	Postgres at localhost:5432 (development only).
+	`);
+	dbUrl =
+		"postgres://dokploy:amukds4wi9001583845717ad2@localhost:5432/dokploy";
 }

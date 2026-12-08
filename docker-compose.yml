@@ -1,0 +1,70 @@
+name: dockyard
+
+services:
+  # Bundled Postgres, optional. It only starts when POSTGRES_URL points at it;
+  # install.sh enables the "bundled-postgres" profile in that case and removes
+  # the container again once you switch to your own database.
+  dokploy-postgres:
+    profiles: [bundled-postgres]
+    image: postgres:16
+    restart: always
+    environment:
+      POSTGRES_USER: dokploy
+      POSTGRES_DB: dokploy
+      # Internal only: the database is not published on the host. Point
+      # POSTGRES_URL at your own server to use a different one.
+      POSTGRES_PASSWORD: dokploy
+    volumes:
+      - dokploy-postgres:/var/lib/postgresql/data
+    networks:
+      - dokploy-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dokploy -d dokploy"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  dokploy:
+    # Built from this fork. Set DOCKYARD_IMAGE in .env to pull a prebuilt
+    # image from your registry instead and run install.sh with --no-build.
+    image: ${DOCKYARD_IMAGE:-dockyard:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      # Full Postgres URL, e.g. postgres://user:pass@host:5432/db.
+      DATABASE_URL: ${POSTGRES_URL:?set POSTGRES_URL in .env}
+      # Optional. Leave empty to derive it from POSTGRES_URL.
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
+      # Dashboard login.
+      DASHBOARD_USERNAME: ${DASHBOARD_USERNAME:-admin}
+      DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?set DASHBOARD_PASSWORD in .env}
+      APP_NAME: ${APP_NAME:-Dockyard}
+      APP_DESCRIPTION: ${APP_DESCRIPTION:-Self-hosted bot runner}
+      # Public URL you open the dashboard at (e.g. http://10.0.0.5:3000).
+      # Optional: login also trusts the host it is reached at.
+      DASHBOARD_URL: ${DASHBOARD_URL:-}
+    ports:
+      # Dashboard port on the host. Change DASHBOARD_PORT in .env.
+      - "${DASHBOARD_PORT:-3000}:3000"
+    volumes:
+      # Dokploy drives the host Docker to run your bots.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Traefik config, app files and backups live here.
+      - /etc/dokploy:/etc/dokploy
+      - dokploy-docker:/root/.docker
+    networks:
+      - dokploy-network
+
+volumes:
+  dokploy-postgres:
+  dokploy-docker:
+
+# Created by install.sh as a Swarm overlay so Dokploy can attach bot services.
+networks:
+  dokploy-network:
+    name: dokploy-network
+    external: true

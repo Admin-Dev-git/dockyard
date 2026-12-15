@@ -1,8 +1,10 @@
 import type {
 	Bot,
 	CreateBotInput,
+	InspectGitInput,
 	LoginResult,
 	LogsPage,
+	RepoInspection,
 	Runtime,
 	RuntimeInfo,
 	SessionInfo,
@@ -56,6 +58,12 @@ export const api = {
 	runtimes: () => request<Record<Runtime, RuntimeInfo>>("/runtimes"),
 	generateSshKey: () =>
 		request<SshKeyPair>("/ssh/keypair", { method: "POST" }),
+	inspectGitRepo: (input: InspectGitInput, signal?: AbortSignal) =>
+		request<RepoInspection>("/git/inspect", {
+			method: "POST",
+			body: JSON.stringify(input),
+			signal,
+		}),
 	listBots: () => request<Bot[]>("/bots"),
 	createBot: (input: CreateBotInput) =>
 		request<Bot>("/bots", { method: "POST", body: JSON.stringify(input) }),

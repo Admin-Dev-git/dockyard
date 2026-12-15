@@ -7,8 +7,10 @@ without Docker images, build pipelines or deployment manifests.
 ## What it does
 
 - **One login**: a single admin account guards the dashboard.
-- **Upload or git**: drag in a few source files or point Dockyard at a public
-  repository (`https://` or `git@host:owner/repo`).
+- **Upload or git**: drag in a few source files or point Dockyard at a public or
+  private repository (`https://` or `git@host:owner/repo`, with a generated SSH
+  deploy key). Paste a repository URL and Dockyard fills in the default branch,
+  entrypoint and start command automatically.
 - **Start, stop, restart**: each bot is a supervised child process with a live
   log stream.
 - **Survives restarts**: bots whose desired state is "running" are started again
@@ -74,7 +76,8 @@ Each bot gets a directory under `BOTS_DIR`:
 Runtime preparation on start:
 
 - **Python** — reads `main.py` (or your entrypoint). If `requirements.txt`
-  exists, creates a virtual environment and installs it once.
+  exists, creates a virtual environment, installs it once, and puts the
+  environment on `PATH` for start commands.
 - **Go** — with a `go.mod`, builds `.dockyard-bot` with `go build` and runs the
   binary; otherwise runs `go run <entrypoint>`.
 - **Node.js** — runs the entrypoint with the host Node binary. If
@@ -131,6 +134,7 @@ All endpoints are under `/api` and require the session cookie except `session`,
 | `POST` | `/login` / `/logout` | Sign in / out |
 | `GET` | `/runtimes` | Installed runtime versions |
 | `POST` | `/ssh/keypair` | Generate a deploy key pair for private repositories |
+| `POST` | `/git/inspect` | Detect the branch, runtime, entrypoint and start command for a repository |
 | `GET` / `POST` | `/bots` | List or create a bot |
 | `GET` / `DELETE` | `/bots/:id` | Fetch or delete a bot |
 | `POST` | `/bots/:id/start` / `stop` / `restart` | Control a bot |

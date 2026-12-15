@@ -211,7 +211,7 @@ const buildRunCommand = (bot: Bot, entrypoint: string, directory: string) => {
 	if (startCommand) {
 		return {
 			command: "/bin/bash",
-			args: ["-lc", startCommand],
+			args: ["-c", startCommand],
 			display: startCommand,
 		};
 	}
@@ -275,6 +275,17 @@ const launch = async (bot: Bot, session: Session) => {
 		const environment = buildEnvironment(bot);
 		await prepare(bot, session, directory, environment, entrypoint);
 		if (session.stopping) throw new StopRequested();
+
+		if (bot.runtime === "python") {
+			const virtualenv = path.join(directory, ".venv");
+			const venvBin = path.join(virtualenv, "bin");
+			if (existsSync(venvBin)) {
+				environment.VIRTUAL_ENV = virtualenv;
+				environment.PATH = [venvBin, environment.PATH]
+					.filter(Boolean)
+					.join(":");
+			}
+		}
 
 		const run = buildRunCommand(bot, entrypoint, directory);
 		appendSystemLog(bot.id, `$ ${run.display}`);

@@ -63,6 +63,25 @@ export type CreateBotInput = {
 	source: BotSource;
 };
 
+export type StartupDetection = {
+	entrypoint: string | null;
+	startCommand: string | null;
+};
+
+export type RepoInspection = {
+	branch: string | null;
+	runtime: Runtime | null;
+	entrypoint: string | null;
+	startCommand: string | null;
+	runtimes: Record<Runtime, StartupDetection>;
+};
+
+export type InspectGitInput = {
+	url: string;
+	branch?: string;
+	sshKey?: string;
+};
+
 export type UpgradeAllResult = {
 	total: number;
 	upgraded: number;

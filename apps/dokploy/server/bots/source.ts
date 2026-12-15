@@ -126,6 +126,7 @@ export const cloneRepo = async (
 	branch: string | undefined,
 	destination: string,
 	sshKey?: string | null,
+	timeoutMs = 180_000,
 ) => {
 	const context = sshKey ? await createSshContext(sshKey) : null;
 	try {
@@ -145,13 +146,17 @@ export const cloneRepo = async (
 			});
 
 			let output = "";
+			let timedOut = false;
 			const collect = (chunk: Buffer) => {
 				output = (output + chunk.toString()).slice(-4000);
 			};
 			child.stdout.on("data", collect);
 			child.stderr.on("data", collect);
 
-			const timer = setTimeout(() => child.kill("SIGKILL"), 180_000);
+			const timer = setTimeout(() => {
+				timedOut = true;
+				child.kill("SIGKILL");
+			}, timeoutMs);
 			child.on("error", (error) => {
 				clearTimeout(timer);
 				reject(error);
@@ -160,12 +165,11 @@ export const cloneRepo = async (
 				clearTimeout(timer);
 				if (code === 0) resolve();
 				else {
-					reject(
-						new HttpError(
-							400,
-							`git clone failed: ${output.trim().split("\n").slice(-3).join(" ")}`,
-						),
-					);
+					const detail = timedOut
+						? `timed out after ${Math.round(timeoutMs / 1000)}s`
+						: output.trim().split("\n").slice(-3).join(" ") ||
+							"unknown error";
+					reject(new HttpError(400, `git clone failed: ${detail}`));
 				}
 			});
 		});
@@ -204,44 +208,158 @@ export type StartupDetection = {
 	startCommand: string | null;
 };
 
+const SKIP_DIRECTORY_NAMES = new Set([
+	".git",
+	".next",
+	".mypy_cache",
+	".pytest_cache",
+	".tox",
+	".venv",
+	"__pycache__",
+	"build",
+	"dist",
+	"node_modules",
+	"venv",
+]);
+
+const shellQuote = (value: string) =>
+	/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)
+		? value
+		: `'${value.replaceAll("'", `'\\''`)}'`;
+
+const listFiles = async (directory: string, maxDepth = 2) => {
+	const files: string[] = [];
+	const walk = async (relative: string, depth: number) => {
+		const entries = await readdir(path.join(directory, relative), {
+			withFileTypes: true,
+		}).catch(() => []);
+		for (const entry of entries) {
+			const next = relative ? `${relative}/${entry.name}` : entry.name;
+			if (entry.isDirectory()) {
+				if (
+					depth >= maxDepth ||
+					SKIP_DIRECTORY_NAMES.has(entry.name) ||
+					entry.name.startsWith(".")
+				) {
+					continue;
+				}
+				await walk(next, depth + 1);
+			} else if (entry.isFile()) {
+				files.push(next);
+			}
+		}
+	};
+	await walk("", 0);
+	return files.sort();
+};
+
+const isTestPath = (file: string) =>
+	file.split("/").some((part) => part === "test" || part === "tests");
+
+const commandForScript = async (directory: string, script: string) => {
+	const firstLine =
+		(
+			await readFile(path.join(directory, script), "utf8").catch(() => "")
+		).split(/\r?\n/, 1)[0] ?? "";
+	if (/python/i.test(firstLine)) return `python3 ${shellQuote(script)}`;
+	if (/\bnode\b/i.test(firstLine)) return `node ${shellQuote(script)}`;
+	return `${/bash/i.test(firstLine) ? "bash" : "sh"} ${shellQuote(script)}`;
+};
+
+const detectStartScript = async (directory: string) => {
+	for (const script of ["start.sh", "run.sh", "bot.sh", "entrypoint.sh"]) {
+		if (await fileExists(path.join(directory, script))) {
+			return commandForScript(directory, script);
+		}
+	}
+	return null;
+};
+
+const detectProcfile = async (directory: string) => {
+	const file = path.join(directory, "Procfile");
+	if (!(await fileExists(file))) return null;
+	const text = await readFile(file, "utf8").catch(() => "");
+	for (const line of text.split(/\r?\n/)) {
+		const match = line.match(/^\s*web:\s*(.+?)\s*$/);
+		const command = match?.[1];
+		if (command) return command;
+	}
+	return null;
+};
+
 export const detectStartup = async (
 	directory: string,
 	runtime: Runtime,
 ): Promise<StartupDetection> => {
+	const procfile = await detectProcfile(directory);
+	const script = await detectStartScript(directory);
+
 	if (runtime === "python") {
 		let entrypoint = await firstExisting(directory, [
 			"main.py",
 			"bot.py",
 			"app.py",
 			"__main__.py",
+			"src/main.py",
+			"src/bot.py",
+			"src/app.py",
+			"app/main.py",
+			"bot/main.py",
 		]);
 		if (!entrypoint) {
-			const entries = await readdir(directory, { withFileTypes: true }).catch(
-				() => [],
-			);
-			entrypoint =
-				entries
-					.filter(
-						(entry) =>
-							entry.isFile() &&
-							entry.name.endsWith(".py") &&
-							!["setup.py", "conftest.py"].includes(entry.name),
-					)
-					.map((entry) => entry.name)
-					.sort()[0] ?? null;
+			const files = await listFiles(directory, 3);
+			const packageMain = files
+				.filter((file) => file.endsWith("/__main__.py") && !isTestPath(file))
+				.sort(
+					(a, b) =>
+						a.split("/").length - b.split("/").length || a.localeCompare(b),
+				)[0];
+			if (packageMain) entrypoint = packageMain;
 		}
-		return { entrypoint, startCommand: null };
+		if (!entrypoint) {
+			const files = await listFiles(directory, 3);
+			entrypoint =
+				files.find(
+					(file) =>
+						file.endsWith(".py") &&
+						!["setup.py", "conftest.py"].includes(path.posix.basename(file)) &&
+						!isTestPath(file),
+				) ?? null;
+		}
+
+		let defaultCommand: string | null = null;
+		if (entrypoint) {
+			const directoryPart = path.posix.dirname(entrypoint);
+			const moduleName = entrypoint.endsWith("/__main__.py")
+				? directoryPart.replaceAll("/", ".")
+				: "";
+			if (
+				moduleName &&
+				/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(moduleName)
+			) {
+				defaultCommand = `python3 -u -m ${moduleName}`;
+			} else {
+				defaultCommand = `python3 -u ${shellQuote(entrypoint)}`;
+			}
+		}
+		return {
+			entrypoint,
+			startCommand: procfile ?? script ?? defaultCommand,
+		};
 	}
 
 	if (runtime === "node") {
 		let main: string | null = null;
-		let startCommand: string | null = null;
+		let packageStart: string | null = null;
 		try {
 			const parsed = JSON.parse(
 				await readFile(path.join(directory, "package.json"), "utf8"),
 			) as { main?: unknown; scripts?: { start?: unknown } };
-			if (typeof parsed.scripts?.start === "string" && parsed.scripts.start.trim()) {
-				startCommand = "npm start";
+			if (
+				typeof parsed.scripts?.start === "string" &&
+				parsed.scripts.start.trim()
+			) {
+				packageStart = "npm start";
 			}
 			if (typeof parsed.main === "string" && parsed.main.trim()) {
 				try {
@@ -265,25 +383,136 @@ export const detectStartup = async (
 				"app.js",
 				"src/index.js",
 				"src/server.js",
+				"src/bot.js",
+				"src/app.js",
 				"dist/index.js",
 			]);
 		}
-		return { entrypoint, startCommand };
+		return {
+			entrypoint,
+			startCommand:
+				procfile ??
+				packageStart ??
+				script ??
+				(entrypoint ? `node ${shellQuote(entrypoint)}` : null),
+		};
 	}
 
 	if (await fileExists(path.join(directory, "go.mod"))) {
-		const entrypoint = await firstExisting(directory, [
+		let entrypoint = await firstExisting(directory, [
 			"main.go",
 			"cmd/bot/main.go",
 			"cmd/main.go",
 			"cmd/server/main.go",
 		]);
+		if (!entrypoint) {
+			const files = await listFiles(directory, 3);
+			entrypoint =
+				files.find((file) => /^cmd\/[^/]+\/main\.go$/.test(file)) ?? null;
+		}
 		return {
 			entrypoint,
-			startCommand: entrypoint ? "./.dockyard-bot" : null,
+			startCommand:
+				procfile ?? (entrypoint ? "./.dockyard-bot" : script),
 		};
 	}
-	return { entrypoint: null, startCommand: null };
+	const mainGo = await firstExisting(directory, ["main.go"]);
+	return {
+		entrypoint: mainGo,
+		startCommand:
+			procfile ?? script ?? (mainGo ? `go run ${shellQuote(mainGo)}` : null),
+	};
+};
+
+const detectRepoRuntime = async (
+	directory: string,
+	runtimes: Record<Runtime, StartupDetection>,
+): Promise<Runtime | null> => {
+	const top = new Set(
+		(await readdir(directory, { withFileTypes: true }).catch(() => [])).map(
+			(entry) => entry.name,
+		),
+	);
+	let python = 0;
+	let node = 0;
+	let go = 0;
+
+	if (top.has("go.mod")) go += 5;
+	if (runtimes.go.entrypoint) go += 1;
+
+	if (top.has("package.json")) {
+		node += 2;
+		try {
+			const parsed = JSON.parse(
+				await readFile(path.join(directory, "package.json"), "utf8"),
+			) as { scripts?: { start?: unknown } };
+			if (
+				typeof parsed.scripts?.start === "string" &&
+				parsed.scripts.start.trim()
+			) {
+				node += 1;
+			}
+		} catch {
+			// ignore malformed package.json
+		}
+	}
+	if (runtimes.node.entrypoint) node += 1;
+
+	if (top.has("requirements.txt")) python += 3;
+	if (top.has("pyproject.toml") || top.has("Pipfile")) python += 2;
+	if (runtimes.python.entrypoint) python += 2;
+	if (runtimes.python.startCommand?.startsWith("python")) python += 1;
+
+	if (go === 0 && node === 0 && python === 0) return null;
+	if (go >= node && go >= python) return "go";
+	if (node >= python) return "node";
+	return "python";
+};
+
+export type RepoInspection = {
+	branch: string | null;
+	runtime: Runtime | null;
+	entrypoint: string | null;
+	startCommand: string | null;
+	runtimes: Record<Runtime, StartupDetection>;
+};
+
+export const inspectRepo = async ({
+	url,
+	branch,
+	sshKey,
+}: {
+	url: string;
+	branch?: string;
+	sshKey?: string | null;
+}): Promise<RepoInspection> => {
+	const repoUrl = assertGitUrl(url);
+	const requestedBranch = branch?.trim() || undefined;
+	if (requestedBranch && requestedBranch.length > 120) {
+		throw new HttpError(400, "Git branch name is too long");
+	}
+	const key = normalizeSshKey(sshKey) || null;
+	const scratch = await mkdtemp(path.join(tmpdir(), "dockyard-inspect-"));
+	const directory = path.join(scratch, "repo");
+	try {
+		await cloneRepo(repoUrl, requestedBranch, directory, key, 60_000);
+		const runtimes: Record<Runtime, StartupDetection> = {
+			python: await detectStartup(directory, "python"),
+			go: await detectStartup(directory, "go"),
+			node: await detectStartup(directory, "node"),
+		};
+		const runtime = await detectRepoRuntime(directory, runtimes);
+		const detected = runtime ? runtimes[runtime] : runtimes.python;
+		return {
+			branch: (await readBranch(directory)) ?? requestedBranch ?? null,
+			runtime,
+			entrypoint: detected.entrypoint,
+			startCommand: detected.startCommand,
+			runtimes,
+		};
+	} finally {
+		await rm(scratch, { recursive: true, force: true }).catch(() => {});
+	}
 };
 
 const prepareFiles = (source: SourceInput & { type: "files" }) => {

@@ -20,7 +20,11 @@ import {
 	startBot,
 	stopBot,
 } from "./bots/runner";
-import { normalizeSshKey, prepareSource } from "./bots/source";
+import {
+	inspectRepo,
+	normalizeSshKey,
+	prepareSource,
+} from "./bots/source";
 import { generateSshKeyPair } from "./bots/ssh";
 import * as store from "./bots/store";
 import {
@@ -214,6 +218,24 @@ const route = async (
 		method === "POST"
 	) {
 		return sendJson(res, 200, await generateSshKeyPair());
+	}
+
+	if (
+		segments.length === 2 &&
+		segments[0] === "git" &&
+		segments[1] === "inspect" &&
+		method === "POST"
+	) {
+		const body = asRecord(await readJson(req, 64 * 1024));
+		return sendJson(
+			res,
+			200,
+			await inspectRepo({
+				url: String(body.url ?? "").trim(),
+				branch: body.branch ? String(body.branch) : undefined,
+				sshKey: body.sshKey ? String(body.sshKey) : undefined,
+			}),
+		);
 	}
 
 	if (segments.length === 1 && segments[0] === "bots") {

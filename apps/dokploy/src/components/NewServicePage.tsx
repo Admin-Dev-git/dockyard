@@ -1,0 +1,1360 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+	AlertTriangle,
+	ArrowLeft,
+	CheckCircle2,
+	Eye,
+	EyeOff,
+	FileText,
+	FileUp,
+	GitBranch,
+	Globe2,
+	KeyRound,
+	Loader2,
+	Lock,
+	Plus,
+	RefreshCw,
+	Rocket,
+	ShieldCheck,
+	Sparkles,
+	Trash2,
+	Upload,
+	X,
+} from "lucide-react";
+import { api, ApiError } from "../api";
+import type {
+	Bot,
+	EnvEntryInput,
+	RepoInspection,
+	RestartPolicy,
+	Runtime,
+	RuntimeInfo,
+} from "../types";
+import { cx, formatBytes } from "../format";
+import { SshKeyPanel } from "./SshKeyPanel";
+import { parseEnvLines } from "./VariablesManager";
+import {
+	Button,
+	ErrorNote,
+	Field,
+	Input,
+	PrivateVaultBadge,
+	RuntimeBadge,
+	Segmented,
+	Textarea,
+} from "./ui";
+
+type GitVisibility = "public" | "private";
+
+const isSshGitUrl = (url: string) =>
+	/^(?:git\+)?ssh:\/\/[^\s]+$/i.test(url) ||
+	/^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$/.test(url);
+
+const toHttpsGitUrl = (raw: string) => {
+	const url = raw.trim();
+	if (!url) return url;
+	const scp = url.match(/^[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):(.+)$/);
+	if (scp && !url.includes("://")) {
+		const [, host, repo] = scp;
+		if (host && repo) return `https://${host}/${repo}`;
+	}
+	const ssh = url.match(/^(?:git\+)?ssh:\/\/(?:[^@/\s]+@)?([^/\s]+)\/(.+)$/i);
+	if (ssh) {
+		const [, host, repo] = ssh;
+		if (host && repo) return `https://${host}/${repo}`;
+	}
+	return url;
+};
+
+const toSshGitUrl = (raw: string) => {
+	const url = raw.trim();
+	if (!url) return url;
+	const https = url.match(/^https?:\/\/(?:[^@/\s]+@)?([^/\s]+)\/(.+?)\/?$/i);
+	if (https) {
+		const [, host, path] = https;
+		if (host && path) {
+			const repo = path.replace(/\.git$/i, "");
+			return `git@${host}:${repo}.git`;
+		}
+	}
+	return url;
+};
+
+const normalizeGitUrl = (raw: string, visibility: GitVisibility) =>
+	visibility === "public" ? toHttpsGitUrl(raw) : toSshGitUrl(raw);
+
+const suggestNameFromUrl = (raw: string) => {
+	const cleaned = raw.trim().replace(/\.git$/i, "").replace(/\/+$/, "");
+	const tail = cleaned.split(/[/:]/).pop() ?? "";
+	return tail.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 60);
+};
+
+const hasCompletePrivateKey = (key: string) =>
+	/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]+-----END [A-Z ]*PRIVATE KEY-----/.test(
+		key,
+	);
+
+type InspectState =
+	| { status: "idle" }
+	| { status: "waiting" }
+	| { status: "loading" }
+	| { status: "ready"; result: RepoInspection }
+	| { status: "error"; message: string };
+
+const RUNTIME_OPTIONS: {
+	value: Runtime;
+	label: string;
+	placeholder: string;
+	desc: string;
+}[] = [
+	{
+		value: "python",
+		label: "Python",
+		placeholder: "main.py",
+		desc: "Auto-creates .venv & installs requirements.txt",
+	},
+	{
+		value: "go",
+		label: "Go",
+		placeholder: "main.go",
+		desc: "Compiles go.mod binary or runs go run",
+	},
+	{
+		value: "node",
+		label: "Node.js",
+		placeholder: "index.js",
+		desc: "Installs production deps from package.json",
+	},
+];
+
+const runtimeLabelFor = (runtime: Runtime) =>
+	RUNTIME_OPTIONS.find((option) => option.value === runtime)?.label ?? runtime;
+
+const shortVersion = (version: string | null | undefined) =>
+	version?.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? "available";
+
+const MAX_FILES = 200;
+const MAX_FILE_SIZE = 5 * 1024 * 1024;
+const MAX_TOTAL_SIZE = 10 * 1024 * 1024;
+
+type DraftVar = {
+	id: string;
+	key: string;
+	value: string;
+	revealed: boolean;
+};
+
+const isEnvFilename = (filename: string) => {
+	const base = filename.split("/").pop() ?? filename;
+	return base === ".env" || base.startsWith(".env.");
+};
+
+export const NewServicePage = ({
+	runtimes,
+	onCreated,
+	onBack,
+}: {
+	runtimes: Record<Runtime, RuntimeInfo>;
+	onCreated: (bot: Bot) => void;
+	onBack: () => void;
+}) => {
+	const [name, setName] = useState("");
+	const [runtime, setRuntime] = useState<Runtime>("python");
+	const [sourceType, setSourceType] = useState<"git" | "files">("git");
+	const [files, setFiles] = useState<File[]>([]);
+	const [envImportNotice, setEnvImportNotice] = useState<string | null>(null);
+	const [gitUrl, setGitUrl] = useState("");
+	const [gitBranch, setGitBranch] = useState("");
+	const [gitVisibility, setGitVisibility] = useState<GitVisibility>("public");
+	const [sshPrivateKey, setSshPrivateKey] = useState("");
+	const [sshPublicKey, setSshPublicKey] = useState("");
+	const [sshFingerprint, setSshFingerprint] = useState("");
+	const [manualKey, setManualKey] = useState(false);
+	const [generatingKey, setGeneratingKey] = useState(false);
+	const [keyError, setKeyError] = useState<string | null>(null);
+	const [entrypoint, setEntrypoint] = useState("");
+	const [startCommand, setStartCommand] = useState("");
+	const [restartPolicy, setRestartPolicy] = useState<RestartPolicy>("on-failure");
+	const [variables, setVariables] = useState<DraftVar[]>([]);
+	const [varKey, setVarKey] = useState("");
+	const [varValue, setVarValue] = useState("");
+	const [showVarValue, setShowVarValue] = useState(false);
+	const [showRawEnv, setShowRawEnv] = useState(false);
+	const [rawEnvText, setRawEnvText] = useState("");
+	const [error, setError] = useState<string | null>(null);
+	const [busy, setBusy] = useState(false);
+	const [dragging, setDragging] = useState(false);
+	const [inspectState, setInspectState] = useState<InspectState>({
+		status: "idle",
+	});
+	const [inspectRevision, setInspectRevision] = useState(0);
+
+	const fileInput = useRef<HTMLInputElement>(null);
+	const inspectAbort = useRef<AbortController | null>(null);
+	const inspectToken = useRef(0);
+	const immediateInspect = useRef(false);
+	const lastRequestedUrl = useRef("");
+	const branchRef = useRef("");
+	const nameManual = useRef(false);
+	const runtimeManual = useRef(false);
+	const manualFields = useRef({
+		branch: false,
+		entrypoint: false,
+		startCommand: false,
+	});
+
+	const placeholder =
+		RUNTIME_OPTIONS.find((option) => option.value === runtime)?.placeholder ??
+		"main.py";
+
+	useEffect(() => {
+		if (sourceType !== "git") {
+			setInspectState({ status: "idle" });
+			return;
+		}
+		const rawUrl = gitUrl.trim();
+		const url = normalizeGitUrl(rawUrl, gitVisibility);
+		const valid =
+			gitVisibility === "public"
+				? /^https:\/\/[^\s]+$/i.test(url)
+				: isSshGitUrl(url);
+		if (!rawUrl || !valid) {
+			lastRequestedUrl.current = "";
+			setInspectState({ status: "idle" });
+			return;
+		}
+		if (gitVisibility === "private" && !hasCompletePrivateKey(sshPrivateKey)) {
+			lastRequestedUrl.current = url;
+			setInspectState({ status: "waiting" });
+			return;
+		}
+
+		lastRequestedUrl.current = url;
+		const token = ++inspectToken.current;
+		const controller = new AbortController();
+		inspectAbort.current = controller;
+		const immediate = immediateInspect.current;
+		immediateInspect.current = false;
+		setInspectState({ status: "loading" });
+
+		const timer = window.setTimeout(() => {
+			api
+				.inspectGitRepo(
+					{
+						url,
+						branch:
+							manualFields.current.branch && branchRef.current.trim()
+								? branchRef.current.trim()
+								: undefined,
+						sshKey: gitVisibility === "private" ? sshPrivateKey : undefined,
+					},
+					controller.signal,
+				)
+				.then((result) => {
+					if (token !== inspectToken.current || controller.signal.aborted) {
+						return;
+					}
+					setInspectState({ status: "ready", result });
+				})
+				.catch((cause: unknown) => {
+					if (token !== inspectToken.current || controller.signal.aborted) {
+						return;
+					}
+					if (cause instanceof DOMException && cause.name === "AbortError") {
+						return;
+					}
+					setInspectState({
+						status: "error",
+						message:
+							cause instanceof ApiError
+								? cause.message
+								: "Could not inspect this repository",
+					});
+				});
+		}, immediate ? 0 : 420);
+
+		return () => {
+			window.clearTimeout(timer);
+			controller.abort();
+			if (inspectAbort.current === controller) inspectAbort.current = null;
+		};
+	}, [sourceType, gitUrl, gitVisibility, sshPrivateKey, inspectRevision]);
+
+	useEffect(() => {
+		if (inspectState.status !== "ready") return;
+		const result = inspectState.result;
+		const activeRuntime =
+			!runtimeManual.current && result.runtime ? result.runtime : runtime;
+		const detection = result.runtimes[activeRuntime] ?? {
+			entrypoint: result.entrypoint,
+			startCommand: result.startCommand,
+		};
+		if (!manualFields.current.branch) {
+			const branch = result.branch ?? "";
+			branchRef.current = branch;
+			setGitBranch(branch);
+		}
+		if (!manualFields.current.entrypoint) {
+			setEntrypoint(detection.entrypoint ?? "");
+		}
+		if (!manualFields.current.startCommand) {
+			setStartCommand(detection.startCommand ?? "");
+		}
+		if (activeRuntime !== runtime) setRuntime(activeRuntime);
+	}, [inspectState, runtime]);
+
+	const clearInspection = () => {
+		inspectAbort.current?.abort();
+		inspectAbort.current = null;
+		inspectToken.current += 1;
+		setInspectState({ status: "idle" });
+	};
+
+	const changeGitUrl = (value: string) => {
+		const next = normalizeGitUrl(value, gitVisibility);
+		if (!nameManual.current) {
+			const suggested = suggestNameFromUrl(value);
+			if (suggested) setName(suggested);
+		}
+		if (next !== lastRequestedUrl.current) {
+			manualFields.current = {
+				branch: false,
+				entrypoint: false,
+				startCommand: false,
+			};
+			branchRef.current = "";
+			setGitBranch("");
+			setEntrypoint("");
+			setStartCommand("");
+			clearInspection();
+		}
+		setGitUrl(value);
+	};
+
+	const blurGitUrl = () => {
+		if (busy) return;
+		const normalized = normalizeGitUrl(gitUrl, gitVisibility);
+		if (normalized !== gitUrl) {
+			immediateInspect.current = true;
+			setGitUrl(normalized);
+			return;
+		}
+		if (
+			gitUrl.trim() &&
+			inspectState.status !== "ready" &&
+			inspectState.status !== "loading"
+		) {
+			immediateInspect.current = true;
+			setInspectRevision((current) => current + 1);
+		}
+	};
+
+	const changeGitBranch = (value: string) => {
+		manualFields.current.branch = true;
+		branchRef.current = value;
+		setGitBranch(value);
+		if (!manualFields.current.entrypoint) setEntrypoint("");
+		if (!manualFields.current.startCommand) setStartCommand("");
+		clearInspection();
+	};
+
+	const blurGitBranch = () => {
+		if (!manualFields.current.branch || !gitUrl.trim()) return;
+		immediateInspect.current = true;
+		setInspectRevision((current) => current + 1);
+	};
+
+	const retryInspection = () => {
+		if (!gitUrl.trim()) return;
+		immediateInspect.current = true;
+		setInspectRevision((current) => current + 1);
+	};
+
+	const changeVisibility = (value: GitVisibility) => {
+		setGitVisibility(value);
+		setKeyError(null);
+		setGitUrl((current) => normalizeGitUrl(current, value));
+		immediateInspect.current = true;
+		setInspectRevision((current) => current + 1);
+	};
+
+	const generateSshKey = async () => {
+		if (generatingKey) return;
+		setGeneratingKey(true);
+		setKeyError(null);
+		try {
+			const pair = await api.generateSshKey();
+			immediateInspect.current = true;
+			setSshPrivateKey(pair.privateKey);
+			setSshPublicKey(pair.publicKey);
+			setSshFingerprint(pair.fingerprint);
+			setManualKey(false);
+		} catch (cause) {
+			setKeyError(
+				cause instanceof ApiError
+					? cause.message
+					: "Could not generate an SSH key",
+			);
+		} finally {
+			setGeneratingKey(false);
+		}
+	};
+
+	const useManualKey = (next: boolean) => {
+		setManualKey(next);
+		setKeyError(null);
+		setSshPrivateKey("");
+		setSshPublicKey("");
+		setSshFingerprint("");
+	};
+
+	const editPrivateKey = (value: string) => {
+		immediateInspect.current = true;
+		setSshPrivateKey(value);
+		setSshPublicKey("");
+		setSshFingerprint("");
+	};
+
+	const addFiles = async (list: FileList | null) => {
+		if (!list) return;
+		const incoming = Array.from(list);
+		const regularFiles: File[] = [];
+		let importedCount = 0;
+
+		for (const file of incoming) {
+			if (isEnvFilename(file.name)) {
+				const text = await file.text();
+				const parsed = parseEnvLines(text);
+				if (parsed.length > 0) {
+					setVariables((current) => {
+						const map = new Map(current.map((item) => [item.key, item]));
+						for (const entry of parsed) {
+							map.set(entry.key, {
+								id: `envfile:${entry.key}:${Date.now()}`,
+								key: entry.key,
+								value: entry.value,
+								revealed: false,
+							});
+						}
+						return [...map.values()];
+					});
+					importedCount += parsed.length;
+				}
+			} else {
+				regularFiles.push(file);
+			}
+		}
+
+		if (importedCount > 0) {
+			setEnvImportNotice(
+				`Imported ${importedCount} variable${importedCount === 1 ? "" : "s"} from .env directly into the Encrypted Vault (excluded from disk upload).`,
+			);
+		}
+
+		const next = [...files];
+		for (const file of regularFiles) {
+			if (!next.some((existing) => existing.name === file.name)) {
+				next.push(file);
+			}
+		}
+		setFiles(next.slice(0, MAX_FILES));
+		if (fileInput.current) fileInput.current.value = "";
+	};
+
+	const addVariable = () => {
+		const trimmed = varKey.trim();
+		if (!trimmed) return;
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+			setError(
+				`Invalid variable name "${trimmed}". Use letters, numbers, and underscores only.`,
+			);
+			return;
+		}
+		setError(null);
+		setVariables((current) => [
+			...current.filter((item) => item.key !== trimmed),
+			{
+				id: `var:${trimmed}:${Date.now()}`,
+				key: trimmed,
+				value: varValue,
+				revealed: false,
+			},
+		]);
+		setVarKey("");
+		setVarValue("");
+	};
+
+	const importRawVariables = () => {
+		const parsed = parseEnvLines(rawEnvText);
+		if (parsed.length === 0) {
+			setError("No valid KEY=value lines found to import.");
+			return;
+		}
+		setError(null);
+		setVariables((current) => {
+			const map = new Map(current.map((item) => [item.key, item]));
+			for (const entry of parsed) {
+				map.set(entry.key, {
+					id: `raw:${entry.key}:${Date.now()}`,
+					key: entry.key,
+					value: entry.value,
+					revealed: false,
+				});
+			}
+			return [...map.values()];
+		});
+		setRawEnvText("");
+		setShowRawEnv(false);
+	};
+
+	const submit = async (event: FormEvent) => {
+		event.preventDefault();
+		if (busy) return;
+		setError(null);
+
+		const trimmedName = name.trim();
+		if (!trimmedName) {
+			setError("Give the service a name.");
+			return;
+		}
+		if (sourceType === "files") {
+			if (files.length === 0) {
+				setError("Choose at least one source file to upload.");
+				return;
+			}
+			const total = files.reduce((sum, file) => sum + file.size, 0);
+			if (files.some((file) => file.size > MAX_FILE_SIZE)) {
+				setError(
+					`Each file must be smaller than ${formatBytes(MAX_FILE_SIZE)}.`,
+				);
+				return;
+			}
+			if (total > MAX_TOTAL_SIZE) {
+				setError(
+					`The upload must be smaller than ${formatBytes(MAX_TOTAL_SIZE)}.`,
+				);
+				return;
+			}
+		}
+
+		let gitUrlForSubmit = gitUrl.trim();
+		if (sourceType === "git") {
+			if (!gitUrlForSubmit) {
+				setError("Enter the git repository URL.");
+				return;
+			}
+			gitUrlForSubmit = normalizeGitUrl(gitUrlForSubmit, gitVisibility);
+			if (gitVisibility === "public") {
+				if (!/^https:\/\/[^\s]+$/i.test(gitUrlForSubmit)) {
+					setError(
+						"Public repositories need an https:// URL, for example https://github.com/you/bot.git",
+					);
+					return;
+				}
+			} else {
+				if (!isSshGitUrl(gitUrlForSubmit)) {
+					setError(
+						"Private repositories need an SSH URL, for example git@github.com:you/bot.git",
+					);
+					return;
+				}
+				if (!sshPrivateKey.trim()) {
+					setError(
+						"Generate an SSH key, or paste an existing private key, for this private repository.",
+					);
+					return;
+				}
+			}
+			if (gitUrlForSubmit !== gitUrl) setGitUrl(gitUrlForSubmit);
+		}
+
+		const pendingVariables: EnvEntryInput[] = variables.map((item) => ({
+			key: item.key,
+			value: item.value,
+		}));
+		if (varKey.trim() && /^[A-Za-z_][A-Za-z0-9_]*$/.test(varKey.trim())) {
+			pendingVariables.push({ key: varKey.trim(), value: varValue });
+		}
+
+		setBusy(true);
+		try {
+			const source =
+				sourceType === "files"
+					? {
+							type: "files" as const,
+							files: await Promise.all(
+								files.map(async (file) => ({
+									path: file.name,
+									content: await file.text(),
+									encoding: "utf8" as const,
+								})),
+							),
+						}
+					: {
+							type: "git" as const,
+							url: gitUrlForSubmit,
+							branch: gitBranch.trim() || undefined,
+							sshKey:
+								gitVisibility === "private"
+									? sshPrivateKey.trim() || undefined
+									: undefined,
+						};
+
+			const bot = await api.createBot({
+				name: trimmedName,
+				runtime,
+				entrypoint: entrypoint.trim() || undefined,
+				startCommand: startCommand.trim() || undefined,
+				restartPolicy,
+				variables: pendingVariables,
+				source,
+			});
+
+			onCreated(bot);
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError
+					? cause.message
+					: "Could not create the service. Check the inputs and try again.",
+			);
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	return (
+		<div className="mx-auto w-full max-w-6xl animate-fade-in px-4 pb-20 pt-6 sm:px-7">
+			{/* Top Page Header */}
+			<div className="mb-6 flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.07] pb-5">
+				<div className="flex items-start gap-3">
+					<button
+						type="button"
+						onClick={onBack}
+						className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.03] text-zinc-400 transition-all hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white"
+						aria-label="Back to services"
+					>
+						<ArrowLeft className="size-4" />
+					</button>
+					<div>
+						<div className="flex flex-wrap items-center gap-2.5">
+							<h1 className="text-[20px] font-semibold tracking-tight text-white">
+								New Service
+							</h1>
+							<PrivateVaultBadge />
+						</div>
+						<p className="mt-1 text-[12.5px] text-zinc-500">
+							Deploy a private Python, Go, or Node.js service with AES-256-GCM
+							encrypted secrets.
+						</p>
+					</div>
+				</div>
+				<Button variant="ghost" onClick={onBack}>
+					Cancel
+				</Button>
+			</div>
+
+			<form
+				onSubmit={submit}
+				className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_330px]"
+			>
+				{/* Left Column: Step-by-step Configuration */}
+				<div className="flex flex-col gap-5">
+					{/* 1. Source Selector */}
+					<section className="rounded-2xl border border-white/[0.08] bg-[#0d0e14] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+						<div className="mb-3.5 flex items-center justify-between">
+							<h2 className="text-[13px] font-semibold text-zinc-100">
+								1. Choose Deployment Source
+							</h2>
+							<span className="text-[11px] text-zinc-500">
+								Auto-detects runtime & startup
+							</span>
+						</div>
+						<div className="grid gap-3 sm:grid-cols-2">
+							<button
+								type="button"
+								onClick={() => setSourceType("git")}
+								className={cx(
+									"flex items-start gap-3 rounded-xl border p-4 text-left transition-all duration-200",
+									sourceType === "git"
+										? "border-violet-400/50 bg-violet-500/[0.09] shadow-[0_12px_30px_-16px_rgba(139,92,246,0.65)]"
+										: "border-white/[0.08] bg-[#090a0f] hover:border-white/[0.16] hover:bg-white/[0.03]",
+								)}
+							>
+								<span
+									className={cx(
+										"flex size-9 shrink-0 items-center justify-center rounded-lg border",
+										sourceType === "git"
+											? "border-violet-400/35 bg-violet-500/20 text-violet-200"
+											: "border-white/[0.08] bg-white/[0.04] text-zinc-400",
+									)}
+								>
+									<GitBranch className="size-4" />
+								</span>
+								<div>
+									<p className="text-[13px] font-semibold text-zinc-100">
+										Git Repository
+									</p>
+									<p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">
+										Clone public HTTPS or private SSH repos with 1-click upgrade
+									</p>
+								</div>
+							</button>
+
+							<button
+								type="button"
+								onClick={() => setSourceType("files")}
+								className={cx(
+									"flex items-start gap-3 rounded-xl border p-4 text-left transition-all duration-200",
+									sourceType === "files"
+										? "border-violet-400/50 bg-violet-500/[0.09] shadow-[0_12px_30px_-16px_rgba(139,92,246,0.65)]"
+										: "border-white/[0.08] bg-[#090a0f] hover:border-white/[0.16] hover:bg-white/[0.03]",
+								)}
+							>
+								<span
+									className={cx(
+										"flex size-9 shrink-0 items-center justify-center rounded-lg border",
+										sourceType === "files"
+											? "border-violet-400/35 bg-violet-500/20 text-violet-200"
+											: "border-white/[0.08] bg-white/[0.04] text-zinc-400",
+									)}
+								>
+									<Upload className="size-4" />
+								</span>
+								<div>
+									<p className="text-[13px] font-semibold text-zinc-100">
+										Upload Source Files
+									</p>
+									<p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500">
+										Drag & drop bot scripts; .env files import straight to Vault
+									</p>
+								</div>
+							</button>
+						</div>
+
+						{/* Source Details */}
+						<div className="mt-4 border-t border-white/[0.06] pt-4">
+							{sourceType === "git" ? (
+								<div className="flex animate-fade-in flex-col gap-3.5">
+									<div className="flex flex-wrap items-center justify-between gap-2">
+										<span className="text-[11px] font-medium tracking-wide text-zinc-400">
+											Repository access
+										</span>
+										<Segmented
+											value={gitVisibility}
+											onChange={changeVisibility}
+											options={[
+												{
+													value: "public",
+													label: "Public HTTPS",
+													icon: <Globe2 className="size-3" />,
+												},
+												{
+													value: "private",
+													label: "Private SSH",
+													icon: <Lock className="size-3" />,
+												},
+											]}
+											className="w-full max-w-[300px]"
+										/>
+									</div>
+
+									<div className="grid gap-3 sm:grid-cols-[2fr_1fr]">
+										<Field
+											label="Repository URL"
+											hint={
+												gitVisibility === "public"
+													? "Public repository — clones via https://"
+													: "Private repository — uses encrypted SSH deploy key"
+											}
+										>
+											<Input
+												placeholder={
+													gitVisibility === "public"
+														? "https://github.com/you/bot.git"
+														: "git@github.com:you/bot.git"
+												}
+												value={gitUrl}
+												onChange={(event) => changeGitUrl(event.target.value)}
+												onBlur={blurGitUrl}
+												onPaste={() => {
+													immediateInspect.current = true;
+												}}
+												spellCheck={false}
+												autoComplete="off"
+												className="font-mono text-xs"
+											/>
+										</Field>
+										<Field
+											label="Branch"
+											hint="Optional — auto-detected"
+										>
+											<Input
+												placeholder="main"
+												value={gitBranch}
+												onChange={(event) =>
+													changeGitBranch(event.target.value)
+												}
+												onBlur={blurGitBranch}
+												className="font-mono text-xs"
+											/>
+										</Field>
+									</div>
+
+									{inspectState.status !== "idle" ? (
+										<div
+											key={inspectState.status}
+											className={cx(
+												"flex animate-slide-down items-start gap-2.5 rounded-xl border px-3.5 py-2.5",
+												inspectState.status === "loading" &&
+													"border-violet-400/25 bg-violet-400/[0.06]",
+												inspectState.status === "ready" &&
+													"border-emerald-400/20 bg-emerald-400/[0.05]",
+												inspectState.status === "waiting" &&
+													"border-amber-400/20 bg-amber-400/[0.04]",
+												inspectState.status === "error" &&
+													"border-rose-500/25 bg-rose-500/[0.07]",
+											)}
+										>
+											<span className="mt-0.5 shrink-0">
+												{inspectState.status === "loading" ? (
+													<Loader2 className="size-4 animate-spin text-violet-300" />
+												) : inspectState.status === "ready" ? (
+													<Sparkles className="size-4 text-emerald-300" />
+												) : inspectState.status === "waiting" ? (
+													<KeyRound className="size-4 text-amber-300" />
+												) : (
+													<AlertTriangle className="size-4 text-rose-300" />
+												)}
+											</span>
+											<div className="min-w-0 flex-1">
+												{inspectState.status === "loading" ? (
+													<p className="text-[11.5px] font-medium text-violet-100">
+														Inspecting repository branch and startup files…
+													</p>
+												) : inspectState.status === "ready" ? (
+													<>
+														<p className="text-[11.5px] font-medium text-emerald-100">
+															Detected{" "}
+															<span className="font-mono text-emerald-200">
+																{inspectState.result.branch ?? "default"}
+															</span>
+														</p>
+														<p className="mt-0.5 truncate font-mono text-[11px] text-zinc-400">
+															{[
+																inspectState.result.runtime
+																	? runtimeLabelFor(inspectState.result.runtime)
+																	: null,
+																inspectState.result.entrypoint,
+																inspectState.result.startCommand,
+															]
+																.filter(Boolean)
+																.join(" · ") || "No startup file detected"}
+														</p>
+													</>
+												) : inspectState.status === "waiting" ? (
+													<p className="text-[11.5px] text-amber-200">
+														Add or generate an SSH deploy key below to inspect
+														this private repository.
+													</p>
+												) : (
+													<p className="text-[11.5px] break-words text-rose-200">
+														{inspectState.message}
+													</p>
+												)}
+											</div>
+											{inspectState.status === "ready" ||
+											inspectState.status === "error" ? (
+												<button
+													type="button"
+													onClick={retryInspection}
+													title="Re-scan repository"
+													className="flex size-6 shrink-0 items-center justify-center rounded-md border border-white/[0.08] bg-white/[0.04] text-zinc-400 hover:text-white"
+												>
+													<RefreshCw className="size-3" />
+												</button>
+											) : null}
+										</div>
+									) : null}
+
+									{gitVisibility === "private" ? (
+										<SshKeyPanel
+											generating={generatingKey}
+											error={keyError}
+											privateKey={sshPrivateKey}
+											publicKey={sshPublicKey}
+											fingerprint={sshFingerprint}
+											manual={manualKey}
+											onGenerate={() => void generateSshKey()}
+											onUseManual={useManualKey}
+											onPrivateKeyChange={editPrivateKey}
+										/>
+									) : null}
+								</div>
+							) : (
+								<div className="flex animate-fade-in flex-col gap-3">
+									<label
+										className={cx(
+											"group flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed px-4 py-8 text-center transition-all duration-300",
+											dragging
+												? "scale-[1.01] border-violet-400/70 bg-violet-400/[0.08]"
+												: "border-white/[0.12] bg-[#090a0f] hover:border-violet-400/40 hover:bg-violet-400/[0.03]",
+										)}
+										onDragEnter={(event) => {
+											event.preventDefault();
+											setDragging(true);
+										}}
+										onDragOver={(event) => event.preventDefault()}
+										onDragLeave={() => setDragging(false)}
+										onDrop={(event) => {
+											event.preventDefault();
+											setDragging(false);
+											void addFiles(event.dataTransfer.files);
+										}}
+									>
+										<span className="mb-1 flex size-11 items-center justify-center rounded-full border border-white/[0.09] bg-white/[0.04] text-zinc-400 transition-transform group-hover:scale-110 group-hover:text-violet-300">
+											<FileUp className="size-5" />
+										</span>
+										<span className="text-[12.5px] font-medium text-zinc-200">
+											Choose files or drag & drop here
+										</span>
+										<span className="text-[11px] text-zinc-500">
+											Up to {formatBytes(MAX_TOTAL_SIZE)} · Any{" "}
+											<code className="font-mono text-zinc-400">.env</code> file
+											is automatically moved to the Encrypted Vault
+										</span>
+										<input
+											ref={fileInput}
+											type="file"
+											multiple
+											className="hidden"
+											onChange={(event) => void addFiles(event.target.files)}
+										/>
+									</label>
+
+									{envImportNotice ? (
+										<div className="flex items-center gap-2 rounded-lg border border-emerald-400/25 bg-emerald-400/[0.07] px-3 py-2 text-[11.5px] text-emerald-200">
+											<CheckCircle2 className="size-4 shrink-0 text-emerald-300" />
+											<span className="flex-1">{envImportNotice}</span>
+											<button
+												type="button"
+												onClick={() => setEnvImportNotice(null)}
+												className="text-emerald-300/70 hover:text-emerald-100"
+											>
+												<X className="size-3.5" />
+											</button>
+										</div>
+									) : null}
+
+									{files.length > 0 ? (
+										<ul className="flex max-h-44 flex-col divide-y divide-white/[0.05] overflow-y-auto rounded-xl border border-white/[0.08] bg-[#090a0f]">
+											{files.map((file) => (
+												<li
+													key={file.name}
+													className="flex items-center justify-between gap-2 px-3 py-2 text-[11.5px]"
+												>
+													<span className="truncate font-mono text-zinc-200">
+														{file.name}
+													</span>
+													<span className="flex shrink-0 items-center gap-2.5 text-zinc-500">
+														{formatBytes(file.size)}
+														<button
+															type="button"
+															onClick={() =>
+																setFiles((current) =>
+																	current.filter(
+																		(item) => item.name !== file.name,
+																	),
+																)
+															}
+															className="text-zinc-500 hover:text-rose-300"
+															aria-label={`Remove ${file.name}`}
+														>
+															<X className="size-3.5" />
+														</button>
+													</span>
+												</li>
+											))}
+										</ul>
+									) : null}
+								</div>
+							)}
+						</div>
+					</section>
+
+					{/* 2. Service Identity & Runtime */}
+					<section className="rounded-2xl border border-white/[0.08] bg-[#0d0e14] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+						<h2 className="mb-3.5 text-[13px] font-semibold text-zinc-100">
+							2. Service Identity & Runtime
+						</h2>
+						<div className="flex flex-col gap-4">
+							<Field
+								label="Service Name"
+								hint="Unique name for this private service"
+							>
+								<Input
+									placeholder="telegram-support-bot"
+									value={name}
+									onChange={(event) => {
+										nameManual.current = true;
+										setName(event.target.value);
+									}}
+									maxLength={80}
+								/>
+							</Field>
+
+							<div>
+								<span className="mb-1.5 block text-[11px] font-medium tracking-wide text-zinc-400">
+									Runtime
+								</span>
+								<div className="grid gap-2.5 sm:grid-cols-3">
+									{RUNTIME_OPTIONS.map((option) => {
+										const info = runtimes[option.value];
+										const active = runtime === option.value;
+										return (
+											<button
+												key={option.value}
+												type="button"
+												onClick={() => {
+													runtimeManual.current = true;
+													setRuntime(option.value);
+												}}
+												aria-pressed={active}
+												className={cx(
+													"flex flex-col gap-2 rounded-xl border p-3 text-left transition-all duration-200",
+													active
+														? "border-violet-400/50 bg-violet-500/[0.1] shadow-[0_10px_24px_-14px_rgba(139,92,246,0.7)]"
+														: "border-white/[0.08] bg-[#090a0f] hover:border-white/[0.16]",
+												)}
+											>
+												<div className="flex items-center justify-between gap-2">
+													<span className="flex items-center gap-2 text-[12.5px] font-semibold text-zinc-100">
+														<RuntimeBadge runtime={option.value} size="sm" />
+														{option.label}
+													</span>
+													<span
+														className={cx(
+															"font-mono text-[10px]",
+															info?.available
+																? "text-emerald-300/90"
+																: "text-amber-400/80",
+														)}
+													>
+														{info?.available
+															? shortVersion(info.version)
+															: "missing"}
+													</span>
+												</div>
+												<p className="text-[10.5px] leading-relaxed text-zinc-500">
+													{option.desc}
+												</p>
+											</button>
+										);
+									})}
+								</div>
+							</div>
+
+							<div className="grid gap-4 sm:grid-cols-2">
+								<Field
+									label="Entrypoint"
+									hint="Optional — auto-detected from source"
+								>
+									<Input
+										placeholder={placeholder}
+										value={entrypoint}
+										onChange={(event) => {
+											manualFields.current.entrypoint = true;
+											setEntrypoint(event.target.value);
+										}}
+										className="font-mono text-xs"
+									/>
+								</Field>
+								<Field
+									label="Start Command"
+									hint="Optional — overrides default runtime command"
+								>
+									<Input
+										placeholder={
+											runtime === "node"
+												? "npm start"
+												: runtime === "go"
+													? "./.dockyard-bot"
+													: "python3 -u main.py"
+										}
+										value={startCommand}
+										onChange={(event) => {
+											manualFields.current.startCommand = true;
+											setStartCommand(event.target.value);
+										}}
+										className="font-mono text-xs"
+									/>
+								</Field>
+							</div>
+
+							<Field
+								label="Bot Runner Restart Policy"
+								hint="Controls automatic crash recovery in the Bot Runner supervisor"
+							>
+								<Segmented
+									value={restartPolicy}
+									onChange={setRestartPolicy}
+									options={[
+										{ value: "on-failure", label: "On Failure" },
+										{ value: "always", label: "Always" },
+										{ value: "never", label: "Never" },
+									]}
+									className="max-w-sm"
+								/>
+							</Field>
+						</div>
+					</section>
+
+					{/* 3. Encrypted Environment Variables */}
+					<section className="rounded-2xl border border-white/[0.08] bg-[#0d0e14] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+						<div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+							<div>
+								<h2 className="text-[13px] font-semibold text-zinc-100">
+									3. Encrypted Environment Variables
+								</h2>
+								<p className="mt-0.5 text-[11px] text-zinc-500">
+									Encrypted with AES-256-GCM · Never written to disk · Never
+									logged
+								</p>
+							</div>
+							<button
+								type="button"
+								onClick={() => setShowRawEnv((v) => !v)}
+								className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-zinc-300 hover:border-white/[0.18] hover:text-white"
+							>
+								<FileText className="size-3" />
+								{showRawEnv ? "Close Raw Paste" : "Paste .env"}
+							</button>
+						</div>
+
+						{showRawEnv ? (
+							<div className="mb-4 animate-slide-down rounded-xl border border-white/[0.09] bg-[#090a0f] p-3">
+								<Textarea
+									rows={4}
+									value={rawEnvText}
+									onChange={(event) => setRawEnvText(event.target.value)}
+									placeholder={"BOT_TOKEN=...\nDATABASE_URL=..."}
+									className="font-mono text-xs"
+								/>
+								<div className="mt-2 flex justify-end gap-2">
+									<Button
+										size="sm"
+										variant="ghost"
+										onClick={() => {
+											setRawEnvText("");
+											setShowRawEnv(false);
+										}}
+									>
+										Cancel
+									</Button>
+									<Button
+										size="sm"
+										disabled={!rawEnvText.trim()}
+										onClick={importRawVariables}
+									>
+										Add to Encrypted List
+									</Button>
+								</div>
+							</div>
+						) : null}
+
+						<div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+							<Input
+								placeholder="BOT_TOKEN"
+								value={varKey}
+								onChange={(event) => setVarKey(event.target.value)}
+								onKeyDown={(event) => {
+									if (event.key === "Enter") {
+										event.preventDefault();
+										addVariable();
+									}
+								}}
+								spellCheck={false}
+								autoComplete="off"
+								className="h-9 font-mono text-xs sm:w-[40%]"
+							/>
+							<div className="relative flex-1">
+								<Input
+									type={showVarValue ? "text" : "password"}
+									placeholder="secret value"
+									value={varValue}
+									onChange={(event) => setVarValue(event.target.value)}
+									onKeyDown={(event) => {
+										if (event.key === "Enter") {
+											event.preventDefault();
+											addVariable();
+										}
+									}}
+									spellCheck={false}
+									autoComplete="new-password"
+									className="h-9 pr-9 font-mono text-xs"
+								/>
+								<button
+									type="button"
+									aria-label={showVarValue ? "Hide value" : "Show value"}
+									onClick={() => setShowVarValue((v) => !v)}
+									className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+								>
+									{showVarValue ? (
+										<EyeOff className="size-3.5" />
+									) : (
+										<Eye className="size-3.5" />
+									)}
+								</button>
+							</div>
+							<Button
+								variant="secondary"
+								onClick={addVariable}
+								disabled={!varKey.trim()}
+								className="h-9"
+							>
+								<Plus className="size-3.5" /> Add
+							</Button>
+						</div>
+
+						{variables.length > 0 ? (
+							<div className="mt-3 divide-y divide-white/[0.05] overflow-hidden rounded-xl border border-white/[0.08] bg-[#090a0f]">
+								{variables.map((item) => (
+									<div
+										key={item.id}
+										className="flex items-center justify-between gap-3 px-3 py-2"
+									>
+										<div className="flex min-w-0 flex-1 items-center gap-2">
+											<Lock className="size-3 shrink-0 text-violet-400" />
+											<span className="truncate font-mono text-[11.5px] font-medium text-zinc-200">
+												{item.key}
+											</span>
+											<span className="text-zinc-600">=</span>
+											<span className="truncate font-mono text-[11.5px] text-zinc-400">
+												{item.revealed
+													? item.value || "—"
+													: "•".repeat(Math.min(Math.max(item.value.length, 6), 14))}
+											</span>
+										</div>
+										<div className="flex shrink-0 items-center gap-1">
+											<button
+												type="button"
+												aria-label={item.revealed ? "Hide" : "Reveal"}
+												onClick={() =>
+													setVariables((current) =>
+														current.map((v) =>
+															v.id === item.id
+																? { ...v, revealed: !v.revealed }
+																: v,
+														),
+													)
+												}
+												className="rounded p-1 text-zinc-500 hover:bg-white/[0.06] hover:text-zinc-200"
+											>
+												{item.revealed ? (
+													<EyeOff className="size-3.5" />
+												) : (
+													<Eye className="size-3.5" />
+												)}
+											</button>
+											<button
+												type="button"
+												aria-label={`Remove ${item.key}`}
+												onClick={() =>
+													setVariables((current) =>
+														current.filter((v) => v.id !== item.id),
+													)
+												}
+												className="rounded p-1 text-zinc-500 hover:bg-rose-500/10 hover:text-rose-300"
+											>
+												<Trash2 className="size-3.5" />
+											</button>
+										</div>
+									</div>
+								))}
+							</div>
+						) : null}
+					</section>
+
+					{error ? <ErrorNote>{error}</ErrorNote> : null}
+				</div>
+
+				{/* Right Column: Live Service Summary & Deploy Action */}
+				<aside className="lg:sticky lg:top-6 lg:self-start">
+					<div className="relative overflow-hidden rounded-2xl border border-white/[0.09] bg-[#0d0e14] p-5 shadow-[0_24px_60px_-24px_rgba(0,0,0,0.9),inset_0_1px_0_rgba(255,255,255,0.05)]">
+						<span
+							aria-hidden
+							className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-violet-400/60 to-transparent"
+						/>
+						<div className="flex items-center gap-3">
+							<RuntimeBadge runtime={runtime} size="lg" />
+							<div className="min-w-0 flex-1">
+								<p className="truncate text-[14px] font-semibold text-white">
+									{name.trim() || "untitled-service"}
+								</p>
+								<p className="mt-0.5 text-[11px] text-zinc-500">
+									{runtimeLabelFor(runtime)} ·{" "}
+									{entrypoint.trim() || placeholder}
+								</p>
+							</div>
+						</div>
+
+						<dl className="mt-5 divide-y divide-white/[0.05] rounded-xl border border-white/[0.06] bg-[#090a0f] text-[11.5px]">
+							<div className="flex items-center justify-between px-3 py-2.5">
+								<dt className="text-zinc-500">Visibility</dt>
+								<dd className="flex items-center gap-1 font-medium text-violet-200">
+									<Lock className="size-3 text-violet-300" /> Private
+								</dd>
+							</div>
+							<div className="flex items-center justify-between px-3 py-2.5">
+								<dt className="text-zinc-500">Encryption</dt>
+								<dd className="font-mono text-[11px] text-emerald-300">
+									AES-256-GCM
+								</dd>
+							</div>
+							<div className="flex items-center justify-between px-3 py-2.5">
+								<dt className="text-zinc-500">Source</dt>
+								<dd className="text-zinc-300">
+									{sourceType === "git"
+										? gitVisibility === "private"
+											? "Private Git (SSH)"
+											: "Public Git"
+										: `${files.length} file${files.length === 1 ? "" : "s"}`}
+								</dd>
+							</div>
+							<div className="flex items-center justify-between px-3 py-2.5">
+								<dt className="text-zinc-500">Encrypted vars</dt>
+								<dd className="font-mono text-zinc-300">
+									{variables.length + (varKey.trim() ? 1 : 0)}
+								</dd>
+							</div>
+							<div className="flex items-center justify-between px-3 py-2.5">
+								<dt className="text-zinc-500">Disk .env files</dt>
+								<dd className="text-emerald-300">Disabled</dd>
+							</div>
+						</dl>
+
+						<div className="mt-4 rounded-xl border border-emerald-400/15 bg-emerald-400/[0.04] p-3 text-[11px] leading-relaxed text-zinc-400">
+							<span className="flex items-center gap-1.5 font-medium text-emerald-200">
+								<ShieldCheck className="size-3.5 text-emerald-300" />
+								Privacy & Shred Guarantee
+							</span>
+							Secrets are injected into memory only, masked in logs, and
+							zero-shredded from disk if you delete this service.
+						</div>
+
+						<Button
+							type="submit"
+							variant="gradient"
+							size="lg"
+							busy={busy}
+							disabled={!name.trim()}
+							className="mt-5 w-full"
+						>
+							{!busy ? <Rocket className="size-4" /> : null}
+							{busy ? "Deploying Private Service…" : "Deploy Service"}
+						</Button>
+					</div>
+				</aside>
+			</form>
+		</div>
+	);
+};

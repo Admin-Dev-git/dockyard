@@ -1,5 +1,12 @@
 import { sql } from "../db";
-import { type Bot, type BotRow, type BotStatus, toBot } from "./types";
+import { decryptSecret, encryptSecret } from "./secrets";
+import {
+	type Bot,
+	type BotRow,
+	type BotStatus,
+	type RestartPolicy,
+	toBot,
+} from "./types";
 
 type StatusPatch = {
 	status?: BotStatus;
@@ -7,6 +14,7 @@ type StatusPatch = {
 	exit_code?: number | null;
 	last_error?: string | null;
 	started_at?: Date | null;
+	restart_count?: number;
 };
 
 export const listBots = async (): Promise<Bot[]> => {
@@ -14,6 +22,11 @@ export const listBots = async (): Promise<Bot[]> => {
 		select * from bots order by created_at desc
 	`;
 	return rows.map(toBot);
+};
+
+export const listBotIds = async (): Promise<string[]> => {
+	const rows = await sql<{ id: string }[]>`select id from bots`;
+	return rows.map((row) => row.id);
 };
 
 export const getBot = async (id: string): Promise<Bot | null> => {
@@ -32,15 +45,19 @@ export const insertBot = async (input: {
 	gitBranch: string | null;
 	gitSshKey: string | null;
 	env: string;
+	restartPolicy?: RestartPolicy;
 }): Promise<Bot> => {
+	const encryptedEnv = encryptSecret(input.env);
+	const encryptedKey = input.gitSshKey ? encryptSecret(input.gitSshKey) : null;
+	const policy = input.restartPolicy ?? "on-failure";
 	const [row] = await sql<BotRow[]>`
 		insert into bots (
 			id, name, runtime, source_type, entrypoint, start_command,
-			git_url, git_branch, git_ssh_key, env
+			git_url, git_branch, git_ssh_key, env, restart_policy
 		)
 		values (${input.id}, ${input.name}, ${input.runtime}, ${input.sourceType},
 			${input.entrypoint}, ${input.startCommand}, ${input.gitUrl},
-			${input.gitBranch}, ${input.gitSshKey}, ${input.env})
+			${input.gitBranch}, ${encryptedKey}, ${encryptedEnv}, ${policy})
 		returning *
 	`;
 	return toBot(row as BotRow);
@@ -59,6 +76,8 @@ export const updateBotStatus = async (id: string, patch: StatusPatch) => {
 				then ${patch.last_error ?? null} else last_error end,
 			started_at = case when ${patch.started_at !== undefined}
 				then ${patch.started_at ?? null} else started_at end,
+			restart_count = case when ${patch.restart_count !== undefined}
+				then ${patch.restart_count ?? 0} else restart_count end,
 			updated_at = now()
 		where id = ${id}
 	`;
@@ -68,7 +87,66 @@ export const getGitSshKey = async (id: string): Promise<string | null> => {
 	const [row] = await sql<{ git_ssh_key: string | null }[]>`
 		select git_ssh_key from bots where id = ${id}
 	`;
-	return row?.git_ssh_key ?? null;
+	return row?.git_ssh_key ? decryptSecret(row.git_ssh_key) : null;
+};
+
+export const getBotEnvText = async (id: string): Promise<string> => {
+	const [row] = await sql<{ env: string }[]>`
+		select env from bots where id = ${id}
+	`;
+	return row?.env ? decryptSecret(row.env) : "";
+};
+
+export const getBotSecrets = async (
+	id: string,
+): Promise<{ envText: string; sshKey: string | null }> => {
+	const [row] = await sql<
+		{ env: string; git_ssh_key: string | null }[]
+	>`select env, git_ssh_key from bots where id = ${id}`;
+	return {
+		envText: row?.env ? decryptSecret(row.env) : "",
+		sshKey: row?.git_ssh_key ? decryptSecret(row.git_ssh_key) : null,
+	};
+};
+
+export const updateBotEnv = async (id: string, envText: string): Promise<Bot> => {
+	const encryptedEnv = encryptSecret(envText);
+	const [row] = await sql<BotRow[]>`
+		update bots
+		set env = ${encryptedEnv}, updated_at = now()
+		where id = ${id}
+		returning *
+	`;
+	return toBot(row as BotRow);
+};
+
+export const updateBotSettings = async (
+	id: string,
+	patch: {
+		name?: string;
+		entrypoint?: string;
+		startCommand?: string | null;
+		gitBranch?: string | null;
+		restartPolicy?: RestartPolicy;
+	},
+): Promise<Bot> => {
+	const [row] = await sql<BotRow[]>`
+		update bots set
+			name = case when ${patch.name !== undefined}
+				then ${patch.name ?? null} else name end,
+			entrypoint = case when ${patch.entrypoint !== undefined}
+				then ${patch.entrypoint ?? null} else entrypoint end,
+			start_command = case when ${patch.startCommand !== undefined}
+				then ${patch.startCommand ?? null} else start_command end,
+			git_branch = case when ${patch.gitBranch !== undefined}
+				then ${patch.gitBranch ?? null} else git_branch end,
+			restart_policy = case when ${patch.restartPolicy !== undefined}
+				then ${patch.restartPolicy ?? "on-failure"} else restart_policy end,
+			updated_at = now()
+		where id = ${id}
+		returning *
+	`;
+	return toBot(row as BotRow);
 };
 
 export const updateBotGitBranch = async (id: string, branch: string) => {

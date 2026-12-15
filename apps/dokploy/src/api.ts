@@ -1,14 +1,18 @@
 import type {
 	Bot,
 	CreateBotInput,
+	DatabaseHealth,
+	EnvEntryInput,
 	InspectGitInput,
 	LoginResult,
 	LogsPage,
 	RepoInspection,
 	Runtime,
 	RuntimeInfo,
+	SecurityStatus,
 	SessionInfo,
 	SshKeyPair,
+	UpdateBotInput,
 	UpgradeAllResult,
 } from "./types";
 
@@ -56,6 +60,8 @@ export const api = {
 		}),
 	logout: () => request<{ ok: true }>("/logout", { method: "POST" }),
 	runtimes: () => request<Record<Runtime, RuntimeInfo>>("/runtimes"),
+	dbHealth: () => request<DatabaseHealth>("/db/health"),
+	security: () => request<SecurityStatus>("/security"),
 	generateSshKey: () =>
 		request<SshKeyPair>("/ssh/keypair", { method: "POST" }),
 	inspectGitRepo: (input: InspectGitInput, signal?: AbortSignal) =>
@@ -67,6 +73,25 @@ export const api = {
 	listBots: () => request<Bot[]>("/bots"),
 	createBot: (input: CreateBotInput) =>
 		request<Bot>("/bots", { method: "POST", body: JSON.stringify(input) }),
+	updateBot: (id: string, input: UpdateBotInput) =>
+		request<Bot>(`/bots/${id}`, {
+			method: "PATCH",
+			body: JSON.stringify(input),
+		}),
+	updateVariables: (
+		id: string,
+		variables: EnvEntryInput[],
+		restart = false,
+	) =>
+		request<Bot>(`/bots/${id}/variables`, {
+			method: "PUT",
+			body: JSON.stringify({ variables, restart }),
+		}),
+	revealVariable: (id: string, key: string) =>
+		request<{ key: string; value: string }>(`/bots/${id}/variables/reveal`, {
+			method: "POST",
+			body: JSON.stringify({ key }),
+		}),
 	startBot: (id: string) =>
 		request<Bot>(`/bots/${id}/start`, { method: "POST" }),
 	stopBot: (id: string) => request<Bot>(`/bots/${id}/stop`, { method: "POST" }),
@@ -76,8 +101,22 @@ export const api = {
 		request<{ ok: true }>(`/bots/${id}`, { method: "DELETE" }),
 	logs: (id: string, cursor: number) =>
 		request<LogsPage>(`/bots/${id}/logs?cursor=${cursor}`),
+	clearLogs: (id: string) =>
+		request<{ ok: true }>(`/bots/${id}/logs`, { method: "DELETE" }),
 	upgradeBot: (id: string) =>
 		request<Bot>(`/bots/${id}/upgrade`, { method: "POST" }),
 	upgradeAll: () =>
 		request<UpgradeAllResult>("/bots/upgrade", { method: "POST" }),
+	startAll: () =>
+		request<{ total: number; started: number }>("/runner/start-all", {
+			method: "POST",
+		}),
+	stopAll: () =>
+		request<{ total: number; stopped: number }>("/runner/stop-all", {
+			method: "POST",
+		}),
+	restartAll: () =>
+		request<{ total: number; restarted: number }>("/runner/restart-all", {
+			method: "POST",
+		}),
 };

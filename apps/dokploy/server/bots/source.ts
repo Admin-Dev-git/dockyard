@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { env } from "../env";
 import { HttpError } from "../http";
+import { createRedactor, shredFile } from "./secrets";
 import type { Runtime, SourceInput } from "./types";
 
 const MAX_FILES = 200;
@@ -118,6 +119,7 @@ const createSshContext = async (key: string): Promise<SshContext> => {
 
 const cleanupSshContext = async (context: SshContext | null) => {
 	if (!context) return;
+	await shredFile(path.join(context.directory, "id_key")).catch(() => {});
 	await rm(context.directory, { recursive: true, force: true }).catch(() => {});
 };
 
@@ -165,9 +167,10 @@ export const cloneRepo = async (
 				clearTimeout(timer);
 				if (code === 0) resolve();
 				else {
+					const redact = createRedactor({ sshKey });
 					const detail = timedOut
 						? `timed out after ${Math.round(timeoutMs / 1000)}s`
-						: output.trim().split("\n").slice(-3).join(" ") ||
+						: redact(output.trim().split("\n").slice(-3).join(" ")) ||
 							"unknown error";
 					reject(new HttpError(400, `git clone failed: ${detail}`));
 				}
@@ -552,7 +555,10 @@ export const prepareSource = async (
 	source: SourceInput,
 	runtime: Runtime,
 ): Promise<PreparedSource> => {
+	const root = botRoot(id);
 	const directory = botAppDir(id);
+	await mkdir(root, { recursive: true, mode: 0o700 });
+	await chmod(root, 0o700).catch(() => {});
 	await rm(directory, { recursive: true, force: true });
 
 	if (source.type === "git") {
@@ -563,6 +569,7 @@ export const prepareSource = async (
 		}
 		const sshKey = normalizeSshKey(source.sshKey) || null;
 		await cloneRepo(url, branch, directory, sshKey);
+		await chmod(directory, 0o700).catch(() => {});
 		const detection = await detectStartup(directory, runtime);
 		return {
 			branch: (await readBranch(directory)) ?? branch ?? null,
@@ -571,11 +578,12 @@ export const prepareSource = async (
 	}
 
 	const files = prepareFiles(source);
-	await mkdir(directory, { recursive: true });
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	await chmod(directory, 0o700).catch(() => {});
 	for (const file of files) {
 		const target = path.join(directory, file.relative);
-		await mkdir(path.dirname(target), { recursive: true });
-		await writeFile(target, file.data);
+		await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+		await writeFile(target, file.data, { mode: 0o600 });
 	}
 	const detection = await detectStartup(directory, runtime);
 	return { branch: null, ...detection };

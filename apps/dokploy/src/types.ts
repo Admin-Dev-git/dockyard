@@ -1,6 +1,20 @@
 export type Runtime = "python" | "go" | "node";
 
+export type RestartPolicy = "never" | "on-failure" | "always";
+
 export type BotStatus = "stopped" | "starting" | "running" | "error";
+
+export type MaskedEnvVar = {
+	key: string;
+	masked: string;
+	length: number;
+};
+
+export type EnvEntryInput = {
+	key: string;
+	value?: string;
+	keepExisting?: boolean;
+};
 
 export type Bot = {
 	id: string;
@@ -12,7 +26,15 @@ export type Bot = {
 	gitUrl: string | null;
 	gitBranch: string | null;
 	hasSshKey: boolean;
-	env: string;
+	variables: MaskedEnvVar[];
+	variableCount: number;
+	encrypted: boolean;
+	visibility: "private";
+	restartPolicy: RestartPolicy;
+	restartCount: number;
+	pid: number | null;
+	memoryBytes: number | null;
+	autoRestartAt: string | null;
 	status: BotStatus;
 	desiredState: "running" | "stopped";
 	exitCode: number | null;
@@ -33,6 +55,18 @@ export type SessionInfo = {
 export type LoginResult = Omit<SessionInfo, "authenticated">;
 
 export type RuntimeInfo = { available: boolean; version: string | null };
+
+export type SecurityStatus = {
+	algorithm: string;
+	explicitKeyConfigured: boolean;
+	privateServices: boolean;
+	directoryMode: string;
+	logRedaction: boolean;
+	diskEnvFiles: boolean;
+	secureShredOnDelete: boolean;
+	serviceCount: number;
+	encryptedVariableCount: number;
+};
 
 export type SshKeyPair = {
 	publicKey: string;
@@ -60,7 +94,42 @@ export type CreateBotInput = {
 	entrypoint?: string;
 	startCommand?: string;
 	env?: string;
+	variables?: EnvEntryInput[];
+	restartPolicy?: RestartPolicy;
 	source: BotSource;
+};
+
+export type UpdateBotInput = {
+	name?: string;
+	entrypoint?: string;
+	startCommand?: string;
+	gitBranch?: string;
+	restartPolicy?: RestartPolicy;
+};
+
+export type DatabaseHealth = {
+	connected: boolean;
+	checkedAt: string;
+	latencyMs: number | null;
+	host: string;
+	port: number;
+	databaseName: string | null;
+	serverVersion: string | null;
+	uptimeSeconds: number | null;
+	databaseSizeBytes: number | null;
+	activeConnections: number | null;
+	maxConnections: number | null;
+	schemaReady: boolean;
+	tableSizeBytes: number | null;
+	services: {
+		total: number;
+		running: number;
+		stopped: number;
+		starting: number;
+		error: number;
+		encryptedRows: number;
+	};
+	error: string | null;
 };
 
 export type StartupDetection = {

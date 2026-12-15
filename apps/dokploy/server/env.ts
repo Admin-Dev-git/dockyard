@@ -34,6 +34,7 @@ export const env = {
 		process.env.DATABASE_URL?.trim() ||
 		"",
 	secret: process.env.BETTER_AUTH_SECRET?.trim() || "",
+	encryptionKey: process.env.DOCKYARD_ENCRYPTION_KEY?.trim() || "",
 	botsDir: path.resolve(
 		process.env.BOTS_DIR?.trim() ||
 			(production ? "/var/lib/dockyard/bots" : path.join(appDir, ".bots")),

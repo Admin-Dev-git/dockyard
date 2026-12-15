@@ -1,5 +1,15 @@
+import {
+	decryptSecret,
+	maskEnvEntries,
+	type MaskedEnvVar,
+	parseEnvEntries,
+} from "./secrets";
+
 export const RUNTIMES = ["python", "go", "node"] as const;
 export type Runtime = (typeof RUNTIMES)[number];
+
+export const RESTART_POLICIES = ["never", "on-failure", "always"] as const;
+export type RestartPolicy = (typeof RESTART_POLICIES)[number];
 
 export const DEFAULT_ENTRYPOINT: Record<Runtime, string> = {
 	python: "main.py",
@@ -20,6 +30,8 @@ export type BotRow = {
 	git_branch: string | null;
 	git_ssh_key: string | null;
 	env: string;
+	restart_policy: RestartPolicy;
+	restart_count: number;
 	status: BotStatus;
 	desired_state: "running" | "stopped";
 	exit_code: number | null;
@@ -39,7 +51,15 @@ export type Bot = {
 	gitUrl: string | null;
 	gitBranch: string | null;
 	hasSshKey: boolean;
-	env: string;
+	variables: MaskedEnvVar[];
+	variableCount: number;
+	encrypted: boolean;
+	visibility: "private";
+	restartPolicy: RestartPolicy;
+	restartCount: number;
+	pid: number | null;
+	memoryBytes: number | null;
+	autoRestartAt: string | null;
 	status: BotStatus;
 	desiredState: "running" | "stopped";
 	exitCode: number | null;
@@ -49,25 +69,47 @@ export type Bot = {
 	updatedAt: string;
 };
 
-export const toBot = (row: BotRow): Bot => ({
-	id: row.id,
-	name: row.name,
-	runtime: row.runtime,
-	sourceType: row.source_type,
-	entrypoint: row.entrypoint,
-	startCommand: row.start_command,
-	gitUrl: row.git_url,
-	gitBranch: row.git_branch,
-	hasSshKey: Boolean(row.git_ssh_key),
-	env: row.env,
-	status: row.status,
-	desiredState: row.desired_state,
-	exitCode: row.exit_code,
-	lastError: row.last_error,
-	startedAt: row.started_at ? row.started_at.toISOString() : null,
-	createdAt: row.created_at.toISOString(),
-	updatedAt: row.updated_at.toISOString(),
-});
+export const toBot = (row: BotRow): Bot => {
+	let variables: MaskedEnvVar[] = [];
+	try {
+		const decryptedEnv = decryptSecret(row.env);
+		variables = maskEnvEntries(parseEnvEntries(decryptedEnv));
+	} catch {
+		variables = [];
+	}
+
+	const policy: RestartPolicy = RESTART_POLICIES.includes(row.restart_policy)
+		? row.restart_policy
+		: "on-failure";
+
+	return {
+		id: row.id,
+		name: row.name,
+		runtime: row.runtime,
+		sourceType: row.source_type,
+		entrypoint: row.entrypoint,
+		startCommand: row.start_command,
+		gitUrl: row.git_url,
+		gitBranch: row.git_branch,
+		hasSshKey: Boolean(row.git_ssh_key),
+		variables,
+		variableCount: variables.length,
+		encrypted: true,
+		visibility: "private",
+		restartPolicy: policy,
+		restartCount: row.restart_count ?? 0,
+		pid: null,
+		memoryBytes: null,
+		autoRestartAt: null,
+		status: row.status,
+		desiredState: row.desired_state,
+		exitCode: row.exit_code,
+		lastError: row.last_error,
+		startedAt: row.started_at ? row.started_at.toISOString() : null,
+		createdAt: row.created_at.toISOString(),
+		updatedAt: row.updated_at.toISOString(),
+	};
+};
 
 export type SourceInput =
 	| { type: "git"; url: string; branch?: string; sshKey?: string }

@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { HttpError } from "../http";
+import { shredFile } from "./secrets";
 
 export type SshKeyPair = {
 	publicKey: string;
@@ -63,6 +64,7 @@ export const generateSshKeyPair = async (): Promise<SshKeyPair> => {
 			comment: KEY_COMMENT,
 		};
 	} finally {
+		await shredFile(keyFile).catch(() => {});
 		await rm(directory, { recursive: true, force: true }).catch(() => {});
 	}
 };

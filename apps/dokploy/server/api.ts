@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import packageInfo from "../package.json";
@@ -13,13 +12,28 @@ import {
 } from "./auth";
 import { HttpError, methodNotAllowed, readJson, sendJson } from "./http";
 import { execInBot } from "./bots/exec";
-import { readLog } from "./bots/log";
+import { clearLog, invalidateRedactor, readLog } from "./bots/log";
 import {
+	enrichBotsWithTelemetry,
+	enrichBotWithTelemetry,
 	removeBot,
+	restartAllRunningBots,
 	restartBot,
+	startAllBots,
 	startBot,
+	stopAllRunningBots,
 	stopBot,
 } from "./bots/runner";
+import { getDatabaseHealth, pingDatabase } from "./db";
+import {
+	createRedactor,
+	envEntriesToRecord,
+	hasExplicitEncryptionKey,
+	isValidEnvKey,
+	parseEnvEntries,
+	serializeEnvEntries,
+	shredAndRemoveDir,
+} from "./bots/secrets";
 import {
 	inspectRepo,
 	normalizeSshKey,
@@ -29,6 +43,8 @@ import { generateSshKeyPair } from "./bots/ssh";
 import * as store from "./bots/store";
 import {
 	DEFAULT_ENTRYPOINT,
+	RESTART_POLICIES,
+	type RestartPolicy,
 	RUNTIMES,
 	type Runtime,
 	type SourceInput,
@@ -38,7 +54,8 @@ import { upgradeAllBots, upgradeBot } from "./bots/upgrade";
 const PACKAGE_VERSION = packageInfo.version;
 
 type RuntimeInfo = { available: boolean; version: string | null };
-let runtimeCache: { at: number; value: Record<Runtime, RuntimeInfo> } | null = null;
+let runtimeCache: { at: number; value: Record<Runtime, RuntimeInfo> } | null =
+	null;
 
 const probe = (bin: string, args: string[]): string | null => {
 	try {
@@ -79,21 +96,71 @@ const asRecord = (value: unknown): Record<string, unknown> =>
 const validateEntrypoint = (value: unknown) => {
 	const entry = String(value ?? "").trim();
 	if (!entry) return "";
-	if (entry.length > 240) throw new HttpError(400, "Entrypoint path is too long");
+	if (entry.length > 240)
+		throw new HttpError(400, "Entrypoint path is too long");
 	if (entry.includes("\\") || entry.startsWith("/") || entry.includes("\0")) {
 		throw new HttpError(400, "Entrypoint must be a relative file path");
 	}
-	if (entry.split("/").some((part) => !part || part === "." || part === "..")) {
+	if (
+		entry
+			.split("/")
+			.some((part) => !part || part === "." || part === "..")
+	) {
 		throw new HttpError(400, "Entrypoint must be a relative file path");
 	}
 	return entry;
 };
 
+const parseEnvInput = (
+	input: Record<string, unknown>,
+	existingRecord?: Record<string, string>,
+): string => {
+	if (Array.isArray(input.variables)) {
+		const entries: { key: string; value: string }[] = [];
+		for (const item of input.variables) {
+			const row = asRecord(item);
+			const key = String(row.key ?? "").trim();
+			if (!key) continue;
+			if (!isValidEnvKey(key)) {
+				throw new HttpError(
+					400,
+					`Invalid variable name "${key}". Use letters, numbers, and underscores only.`,
+				);
+			}
+			const value =
+				row.keepExisting === true && existingRecord && key in existingRecord
+					? (existingRecord[key] ?? "")
+					: String(row.value ?? "");
+			if (value.includes("\0")) {
+				throw new HttpError(
+					400,
+					`Variable "${key}" contains invalid characters`,
+				);
+			}
+			entries.push({ key, value });
+		}
+		const serialized = serializeEnvEntries(entries);
+		if (serialized.length > 50_000) {
+			throw new HttpError(400, "Environment variables are too large");
+		}
+		return serialized;
+	}
+
+	const envText = String(input.env ?? "");
+	if (envText.length > 50_000) {
+		throw new HttpError(400, "Environment variables are too large");
+	}
+	if (envText.includes("\0")) {
+		throw new HttpError(400, "Environment variables contain invalid characters");
+	}
+	return serializeEnvEntries(parseEnvEntries(envText));
+};
+
 const parseCreateInput = (body: unknown) => {
 	const input = asRecord(body);
 	const name = String(input.name ?? "").trim();
-	if (!name) throw new HttpError(400, "Bot name is required");
-	if (name.length > 80) throw new HttpError(400, "Bot name is too long");
+	if (!name) throw new HttpError(400, "Service name is required");
+	if (name.length > 80) throw new HttpError(400, "Service name is too long");
 
 	const runtime = String(input.runtime ?? "") as Runtime;
 	if (!RUNTIMES.includes(runtime)) {
@@ -103,7 +170,10 @@ const parseCreateInput = (body: unknown) => {
 	const source = asRecord(input.source);
 	const sourceType = String(source.type ?? "");
 	if (sourceType !== "git" && sourceType !== "files") {
-		throw new HttpError(400, "Source must be a git repository or uploaded files");
+		throw new HttpError(
+			400,
+			"Source must be a git repository or uploaded files",
+		);
 	}
 
 	const entrypoint = validateEntrypoint(input.entrypoint);
@@ -114,10 +184,17 @@ const parseCreateInput = (body: unknown) => {
 	if (startCommand.includes("\0")) {
 		throw new HttpError(400, "Start command contains invalid characters");
 	}
-	const envText = String(input.env ?? "");
-	if (envText.length > 20_000) {
-		throw new HttpError(400, "Environment variables are too large");
+	const envText = parseEnvInput(input);
+	const rawPolicy = input.restartPolicy
+		? String(input.restartPolicy)
+		: "on-failure";
+	if (!RESTART_POLICIES.includes(rawPolicy as RestartPolicy)) {
+		throw new HttpError(
+			400,
+			"Restart policy must be never, on-failure, or always",
+		);
 	}
+	const restartPolicy = rawPolicy as RestartPolicy;
 
 	if (sourceType === "git") {
 		return {
@@ -126,6 +203,7 @@ const parseCreateInput = (body: unknown) => {
 			entrypoint,
 			startCommand: startCommand || undefined,
 			envText,
+			restartPolicy,
 			source: {
 				type: "git",
 				url: String(source.url ?? "").trim(),
@@ -142,6 +220,7 @@ const parseCreateInput = (body: unknown) => {
 		entrypoint,
 		startCommand: startCommand || undefined,
 		envText,
+		restartPolicy,
 		source: {
 			type: "files",
 			files: files.map((file) => {
@@ -149,7 +228,10 @@ const parseCreateInput = (body: unknown) => {
 				return {
 					path: String(record.path ?? ""),
 					content: String(record.content ?? ""),
-					encoding: record.encoding === "base64" ? ("base64" as const) : ("utf8" as const),
+					encoding:
+						record.encoding === "base64"
+							? ("base64" as const)
+							: ("utf8" as const),
 				};
 			}),
 		} satisfies SourceInput,
@@ -158,8 +240,8 @@ const parseCreateInput = (body: unknown) => {
 
 const requireBot = async (id: string) => {
 	const bot = await store.getBot(id);
-	if (!bot) throw new HttpError(404, "Bot not found");
-	return bot;
+	if (!bot) throw new HttpError(404, "Service not found");
+	return enrichBotWithTelemetry(bot);
 };
 
 const route = async (
@@ -168,10 +250,17 @@ const route = async (
 	url: URL,
 ) => {
 	const method = req.method ?? "GET";
-	const segments = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean);
+	const segments = url.pathname
+		.replace(/^\/api\/?/, "")
+		.split("/")
+		.filter(Boolean);
 
 	if (segments.length === 1 && segments[0] === "health" && method === "GET") {
-		return sendJson(res, 200, { ok: true });
+		const dbOk = await pingDatabase();
+		return sendJson(res, dbOk ? 200 : 503, {
+			ok: dbOk,
+			db: dbOk ? "connected" : "unreachable",
+		});
 	}
 
 	if (segments.length === 1 && segments[0] === "session" && method === "GET") {
@@ -213,6 +302,45 @@ const route = async (
 
 	if (
 		segments.length === 2 &&
+		segments[0] === "db" &&
+		segments[1] === "health" &&
+		method === "GET"
+	) {
+		return sendJson(res, 200, await getDatabaseHealth());
+	}
+
+	if (segments.length === 2 && segments[0] === "runner" && method === "POST") {
+		if (segments[1] === "start-all") {
+			return sendJson(res, 200, await startAllBots());
+		}
+		if (segments[1] === "stop-all") {
+			return sendJson(res, 200, await stopAllRunningBots());
+		}
+		if (segments[1] === "restart-all") {
+			return sendJson(res, 200, await restartAllRunningBots());
+		}
+	}
+
+	if (segments.length === 1 && segments[0] === "security" && method === "GET") {
+		const bots = await store.listBots();
+		return sendJson(res, 200, {
+			algorithm: "AES-256-GCM",
+			explicitKeyConfigured: hasExplicitEncryptionKey(),
+			privateServices: true,
+			directoryMode: "0700",
+			logRedaction: true,
+			diskEnvFiles: false,
+			secureShredOnDelete: true,
+			serviceCount: bots.length,
+			encryptedVariableCount: bots.reduce(
+				(sum, item) => sum + item.variableCount,
+				0,
+			),
+		});
+	}
+
+	if (
+		segments.length === 2 &&
 		segments[0] === "ssh" &&
 		segments[1] === "keypair" &&
 		method === "POST"
@@ -240,7 +368,7 @@ const route = async (
 
 	if (segments.length === 1 && segments[0] === "bots") {
 		if (method === "GET") {
-			return sendJson(res, 200, await store.listBots());
+			return sendJson(res, 200, enrichBotsWithTelemetry(await store.listBots()));
 		}
 		if (method === "POST") {
 			const input = parseCreateInput(await readJson(req));
@@ -273,17 +401,22 @@ const route = async (
 								: null,
 						gitSshKey: sshKey,
 						env: input.envText,
+						restartPolicy: input.restartPolicy,
 					});
 				} catch (error) {
-					await rm(path.join(env.botsDir, id), { recursive: true, force: true });
+					await shredAndRemoveDir(path.join(env.botsDir, id));
 					if (store.isUniqueViolation(error)) {
-						throw new HttpError(409, "A bot with that name already exists");
+						throw new HttpError(409, "A service with that name already exists");
 					}
 					throw error;
 				}
 			})();
 			await startBot(bot);
-			return sendJson(res, 201, (await store.getBot(bot.id)) ?? bot);
+			return sendJson(
+				res,
+				201,
+				enrichBotWithTelemetry((await store.getBot(bot.id)) ?? bot),
+			);
 		}
 		throw methodNotAllowed();
 	}
@@ -303,11 +436,102 @@ const route = async (
 
 		if (segments.length === 2) {
 			if (method === "GET") return sendJson(res, 200, bot);
+			if (method === "PATCH") {
+				const body = asRecord(await readJson(req, 64 * 1024));
+				const patch: {
+					name?: string;
+					entrypoint?: string;
+					startCommand?: string | null;
+					gitBranch?: string | null;
+					restartPolicy?: RestartPolicy;
+				} = {};
+				if (body.name !== undefined) {
+					const name = String(body.name).trim();
+					if (!name) throw new HttpError(400, "Service name is required");
+					if (name.length > 80)
+						throw new HttpError(400, "Service name is too long");
+					patch.name = name;
+				}
+				if (body.entrypoint !== undefined) {
+					const entrypoint = validateEntrypoint(body.entrypoint);
+					if (!entrypoint)
+						throw new HttpError(400, "Entrypoint cannot be empty");
+					patch.entrypoint = entrypoint;
+				}
+				if (body.startCommand !== undefined) {
+					const cmd = String(body.startCommand ?? "").trim();
+					if (cmd.length > 2000)
+						throw new HttpError(400, "Start command is too long");
+					if (cmd.includes("\0"))
+						throw new HttpError(400, "Start command contains invalid characters");
+					patch.startCommand = cmd || null;
+				}
+				if (body.gitBranch !== undefined && bot.sourceType === "git") {
+					const branch = String(body.gitBranch ?? "").trim();
+					if (branch.length > 120)
+						throw new HttpError(400, "Git branch name is too long");
+					patch.gitBranch = branch || null;
+				}
+				if (body.restartPolicy !== undefined) {
+					const rawPolicy = String(body.restartPolicy);
+					if (!RESTART_POLICIES.includes(rawPolicy as RestartPolicy)) {
+						throw new HttpError(
+							400,
+							"Restart policy must be never, on-failure, or always",
+						);
+					}
+					patch.restartPolicy = rawPolicy as RestartPolicy;
+				}
+				try {
+					const updated = await store.updateBotSettings(id, patch);
+					return sendJson(res, 200, enrichBotWithTelemetry(updated));
+				} catch (error) {
+					if (store.isUniqueViolation(error)) {
+						throw new HttpError(409, "A service with that name already exists");
+					}
+					throw error;
+				}
+			}
 			if (method === "DELETE") {
 				await removeBot(id);
 				return sendJson(res, 200, { ok: true });
 			}
 			throw methodNotAllowed();
+		}
+
+		if (
+			segments.length === 3 &&
+			segments[2] === "variables" &&
+			method === "PUT"
+		) {
+			const body = asRecord(await readJson(req, 256 * 1024));
+			const currentText = await store.getBotEnvText(id);
+			const existingRecord = envEntriesToRecord(parseEnvEntries(currentText));
+			const envText = parseEnvInput(body, existingRecord);
+			const updated = await store.updateBotEnv(id, envText);
+			invalidateRedactor(id);
+			if (body.restart === true) {
+				await restartBot(updated);
+				return sendJson(res, 200, (await store.getBot(id)) ?? updated);
+			}
+			return sendJson(res, 200, updated);
+		}
+
+		if (
+			segments.length === 4 &&
+			segments[2] === "variables" &&
+			segments[3] === "reveal" &&
+			method === "POST"
+		) {
+			const body = asRecord(await readJson(req, 16 * 1024));
+			const key = String(body.key ?? "").trim();
+			if (!key) throw new HttpError(400, "Variable key is required");
+			const envText = await store.getBotEnvText(id);
+			const record = envEntriesToRecord(parseEnvEntries(envText));
+			if (!(key in record)) {
+				throw new HttpError(404, "Variable not found");
+			}
+			return sendJson(res, 200, { key, value: record[key] ?? "" });
 		}
 
 		if (segments.length === 3 && segments[2] === "start" && method === "POST") {
@@ -318,19 +542,40 @@ const route = async (
 			await stopBot(id);
 			return sendJson(res, 200, await requireBot(id));
 		}
-		if (segments.length === 3 && segments[2] === "restart" && method === "POST") {
+		if (
+			segments.length === 3 &&
+			segments[2] === "restart" &&
+			method === "POST"
+		) {
 			await restartBot(bot);
 			return sendJson(res, 200, await requireBot(id));
 		}
-		if (segments.length === 3 && segments[2] === "logs" && method === "GET") {
-			const cursor = Number.parseInt(url.searchParams.get("cursor") ?? "0", 10);
-			return sendJson(
-				res,
-				200,
-				await readLog(id, Number.isFinite(cursor) && cursor > 0 ? cursor : 0),
-			);
+		if (segments.length === 3 && segments[2] === "logs") {
+			if (method === "GET") {
+				const cursor = Number.parseInt(
+					url.searchParams.get("cursor") ?? "0",
+					10,
+				);
+				return sendJson(
+					res,
+					200,
+					await readLog(
+						id,
+						Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
+					),
+				);
+			}
+			if (method === "DELETE") {
+				await clearLog(id);
+				return sendJson(res, 200, { ok: true });
+			}
+			throw methodNotAllowed();
 		}
-		if (segments.length === 3 && segments[2] === "upgrade" && method === "POST") {
+		if (
+			segments.length === 3 &&
+			segments[2] === "upgrade" &&
+			method === "POST"
+		) {
 			return sendJson(res, 200, await upgradeBot(bot));
 		}
 		if (segments.length === 3 && segments[2] === "exec" && method === "POST") {
@@ -353,7 +598,9 @@ export const handleApi = async (
 		if (error instanceof HttpError) {
 			return sendJson(res, error.status, { error: error.message });
 		}
-		console.error("[dockyard] API error:", error);
+		const safeRedact = createRedactor();
+		const msg = error instanceof Error ? safeRedact(error.message) : "Unknown error";
+		console.error("[dockyard] API error:", msg);
 		return sendJson(res, 500, { error: "Internal server error" });
 	}
 };

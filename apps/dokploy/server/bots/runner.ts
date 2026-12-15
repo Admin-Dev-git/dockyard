@@ -1,16 +1,29 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, readdir } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../env";
-import { appendLog, appendSystemLog, flushLogs, rotateLog } from "./log";
+import { killExecsForBot } from "./exec";
+import {
+	appendLog,
+	appendSystemLog,
+	flushLogs,
+	invalidateRedactor,
+	isBotDeleting,
+	markDeleting,
+	rotateLog,
+	unmarkDeleting,
+} from "./log";
+import {
+	createRedactor,
+	envEntriesToRecord,
+	parseEnvEntries,
+	type SecretRedactor,
+	shredAndRemoveDir,
+} from "./secrets";
 import { botAppDir, botRoot } from "./source";
 import * as store from "./store";
-import {
-	type Bot,
-	DEFAULT_ENTRYPOINT,
-	type Runtime,
-} from "./types";
+import { type Bot, DEFAULT_ENTRYPOINT } from "./types";
 
 type Session = {
 	child: ChildProcess | null;
@@ -18,6 +31,14 @@ type Session = {
 	stopping: boolean;
 	starting: boolean;
 	shutdown: boolean;
+	spawnedAt: number | null;
+	consecutiveFailures: number;
+};
+
+type PendingRestart = {
+	timer: ReturnType<typeof setTimeout>;
+	at: string;
+	consecutive: number;
 };
 
 class StopRequested extends Error {
@@ -27,9 +48,48 @@ class StopRequested extends Error {
 }
 
 const sessions = new Map<string, Session>();
+const pendingRestarts = new Map<string, PendingRestart>();
+
+const RESTART_BACKOFF_MS = [2000, 5000, 12_000, 25_000, 45_000];
+const MAX_CONSECUTIVE_RAPID_FAILURES = 5;
+const HEALTHY_UPTIME_RESET_MS = 30_000;
 
 const sleep = (ms: number) =>
 	new Promise((resolve) => setTimeout(resolve, ms));
+
+const clearPendingRestart = (id: string) => {
+	const pending = pendingRestarts.get(id);
+	if (!pending) return;
+	clearTimeout(pending.timer);
+	pendingRestarts.delete(id);
+};
+
+const readProcessMemoryBytes = (pid: number | undefined): number | null => {
+	if (!pid) return null;
+	try {
+		const statm = readFileSync(`/proc/${pid}/statm`, "utf8").trim().split(/\s+/);
+		const rssPages = Number.parseInt(statm[1] ?? "", 10);
+		if (!Number.isFinite(rssPages) || rssPages <= 0) return null;
+		return rssPages * 4096;
+	} catch {
+		return null;
+	}
+};
+
+export const enrichBotWithTelemetry = (bot: Bot): Bot => {
+	const session = sessions.get(bot.id);
+	const pending = pendingRestarts.get(bot.id);
+	const pid = session?.child?.pid ?? null;
+	return {
+		...bot,
+		pid,
+		memoryBytes: pid ? readProcessMemoryBytes(pid) : null,
+		autoRestartAt: pending?.at ?? null,
+	};
+};
+
+export const enrichBotsWithTelemetry = (bots: Bot[]): Bot[] =>
+	bots.map(enrichBotWithTelemetry);
 
 const signalChild = (child: ChildProcess, signal: NodeJS.Signals) => {
 	if (!child.pid) return;
@@ -55,36 +115,18 @@ const ENV_ALLOWLIST = [
 	"TMPDIR",
 ];
 
-const parseEnv = (text: string) => {
-	const values: Record<string, string> = {};
-	for (const line of text.split("\n")) {
-		const trimmed = line.trim();
-		if (!trimmed || trimmed.startsWith("#")) continue;
-		const index = trimmed.indexOf("=");
-		if (index <= 0) continue;
-		const key = trimmed.slice(0, index).trim();
-		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-		let value = trimmed.slice(index + 1).trim();
-		const quote = value[0];
-		if (quote && (quote === "\"" || quote === "'") && value.endsWith(quote)) {
-			value = value.slice(1, -1);
-		}
-		values[key] = value;
-	}
-	return values;
-};
-
-export const buildEnvironment = (bot: Bot) => {
+export const buildEnvironment = (botId: string, envText: string) => {
 	const environment: Record<string, string> = {};
 	for (const key of ENV_ALLOWLIST) {
 		const value = process.env[key];
 		if (value) environment[key] = value;
 	}
-	environment.HOME = botRoot(bot.id);
+	environment.HOME = botRoot(botId);
 	environment.NODE_ENV = "production";
 	environment.PYTHONUNBUFFERED = "1";
 	environment.PYTHONDONTWRITEBYTECODE = "1";
-	return { ...environment, ...parseEnv(bot.env) };
+	const parsed = envEntriesToRecord(parseEnvEntries(envText));
+	return { ...environment, ...parsed };
 };
 
 const runLogged = (
@@ -96,11 +138,11 @@ const runLogged = (
 	environment: Record<string, string>,
 ) =>
 	new Promise<number>((resolve, reject) => {
-		if (session.stopping) {
+		if (session.stopping || isBotDeleting(bot.id)) {
 			resolve(-1);
 			return;
 		}
-		appendSystemLog(bot.id, `$ ${path.basename(command)} ${args.join(" ")}`);
+		void appendSystemLog(bot.id, `$ ${path.basename(command)} ${args.join(" ")}`);
 		const child = spawn(command, args, {
 			cwd,
 			env: environment,
@@ -133,7 +175,7 @@ const prepare = async (
 		const requirements = path.join(directory, "requirements.txt");
 		const virtualenv = path.join(directory, ".venv");
 		if (existsSync(requirements) && !existsSync(virtualenv)) {
-			appendSystemLog(bot.id, "creating Python virtual environment");
+			void appendSystemLog(bot.id, "creating Python virtual environment");
 			const created = await runLogged(
 				bot,
 				session,
@@ -148,12 +190,20 @@ const prepare = async (
 					"could not create a virtual environment (install python3-venv)",
 				);
 			}
-			appendSystemLog(bot.id, "installing requirements.txt");
+			void appendSystemLog(bot.id, "installing requirements.txt");
 			const installed = await runLogged(
 				bot,
 				session,
 				path.join(virtualenv, "bin", "python"),
-				["-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", "requirements.txt"],
+				[
+					"-m",
+					"pip",
+					"install",
+					"--disable-pip-version-check",
+					"-q",
+					"-r",
+					"requirements.txt",
+				],
 				directory,
 				environment,
 			);
@@ -169,7 +219,7 @@ const prepare = async (
 		const hasPackage = existsSync(path.join(directory, "package.json"));
 		const hasModules = existsSync(path.join(directory, "node_modules"));
 		if (hasPackage && !hasModules) {
-			appendSystemLog(bot.id, "installing npm dependencies");
+			void appendSystemLog(bot.id, "installing npm dependencies");
 			const installed = await runLogged(
 				bot,
 				session,
@@ -190,7 +240,7 @@ const prepare = async (
 		const packageDir = path.posix.dirname(entrypoint);
 		const buildTarget =
 			!packageDir || packageDir === "." ? "." : `./${packageDir}`;
-		appendSystemLog(bot.id, `building Go bot (${buildTarget})`);
+		void appendSystemLog(bot.id, `building Go bot (${buildTarget})`);
 		const built = await runLogged(
 			bot,
 			session,
@@ -218,10 +268,18 @@ const buildRunCommand = (bot: Bot, entrypoint: string, directory: string) => {
 	if (bot.runtime === "python") {
 		const virtualenv = path.join(directory, ".venv", "bin", "python");
 		const python = existsSync(virtualenv) ? virtualenv : env.pythonBin;
-		return { command: python, args: ["-u", entrypoint], display: `python -u ${entrypoint}` };
+		return {
+			command: python,
+			args: ["-u", entrypoint],
+			display: `python -u ${entrypoint}`,
+		};
 	}
 	if (bot.runtime === "node") {
-		return { command: env.nodeBin, args: [entrypoint], display: `node ${entrypoint}` };
+		return {
+			command: env.nodeBin,
+			args: [entrypoint],
+			display: `node ${entrypoint}`,
+		};
 	}
 	const binary = path.join(directory, ".dockyard-bot");
 	if (existsSync(binary)) {
@@ -239,7 +297,8 @@ const finalStatus = (
 	code: number | null,
 	signal: NodeJS.Signals | null,
 ) => ({
-	status: session.stopping || code === 0 ? ("stopped" as const) : ("error" as const),
+	status:
+		session.stopping || code === 0 ? ("stopped" as const) : ("error" as const),
 	exit_code: code,
 	last_error:
 		session.stopping || code === 0
@@ -253,14 +312,81 @@ const finalStatus = (
 		: {}),
 });
 
+const scheduleAutoRestart = async (
+	botId: string,
+	code: number | null,
+	session: Session,
+) => {
+	if (session.stopping || session.shutdown || isBotDeleting(botId)) return;
+	const fresh = await store.getBot(botId);
+	if (!fresh || fresh.desiredState !== "running") return;
+
+	const shouldRestart =
+		fresh.restartPolicy === "always" ||
+		(fresh.restartPolicy === "on-failure" && code !== 0);
+	if (!shouldRestart) return;
+
+	const ranMs = session.spawnedAt ? Date.now() - session.spawnedAt : 0;
+	const nextConsecutive =
+		ranMs >= HEALTHY_UPTIME_RESET_MS ? 1 : session.consecutiveFailures + 1;
+
+	if (nextConsecutive > MAX_CONSECUTIVE_RAPID_FAILURES) {
+		void appendSystemLog(
+			botId,
+			`[runner] auto-restart paused after ${MAX_CONSECUTIVE_RAPID_FAILURES} rapid exits; fix the error and start manually`,
+		);
+		return;
+	}
+
+	const delayMs =
+		RESTART_BACKOFF_MS[
+			Math.min(nextConsecutive - 1, RESTART_BACKOFF_MS.length - 1)
+		] ?? 5000;
+	const at = new Date(Date.now() + delayMs).toISOString();
+
+	clearPendingRestart(botId);
+	void appendSystemLog(
+		botId,
+		`[runner] policy "${fresh.restartPolicy}": scheduling restart #${fresh.restartCount + 1} in ${Math.round(delayMs / 1000)}s`,
+	);
+
+	const timer = setTimeout(() => {
+		pendingRestarts.delete(botId);
+		void (async () => {
+			if (isBotDeleting(botId)) return;
+			const latest = await store.getBot(botId);
+			if (!latest || latest.desiredState !== "running") return;
+			await store.updateBotStatus(botId, {
+				restart_count: latest.restartCount + 1,
+			});
+			await startBot(latest, nextConsecutive);
+		})();
+	}, delayMs);
+	timer.unref();
+
+	pendingRestarts.set(botId, {
+		timer,
+		at,
+		consecutive: nextConsecutive,
+	});
+};
+
 const launch = async (bot: Bot, session: Session) => {
+	let redact: SecretRedactor = createRedactor();
 	try {
+		if (isBotDeleting(bot.id) || session.stopping) throw new StopRequested();
+		const secrets = await store.getBotSecrets(bot.id);
+		redact = createRedactor(secrets);
+
+		await chmod(botRoot(bot.id), 0o700).catch(() => {});
 		await rotateLog(bot.id);
 		const entrypoint = bot.entrypoint || DEFAULT_ENTRYPOINT[bot.runtime];
-		appendSystemLog(
+		void appendSystemLog(
 			bot.id,
 			`starting "${bot.name}" (${bot.runtime}, ${
-				bot.startCommand ? `command ${bot.startCommand}` : `entrypoint ${entrypoint}`
+				bot.startCommand
+					? `command ${bot.startCommand}`
+					: `entrypoint ${entrypoint}`
 			})`,
 		);
 
@@ -268,13 +394,14 @@ const launch = async (bot: Bot, session: Session) => {
 		if (!existsSync(directory)) {
 			throw new Error("source directory is missing; delete and recreate the bot");
 		}
+		await chmod(directory, 0o700).catch(() => {});
 		if (!bot.startCommand && !existsSync(path.join(directory, entrypoint))) {
 			throw new Error(`entrypoint "${entrypoint}" was not found in the source`);
 		}
 
-		const environment = buildEnvironment(bot);
+		const environment = buildEnvironment(bot.id, secrets.envText);
 		await prepare(bot, session, directory, environment, entrypoint);
-		if (session.stopping) throw new StopRequested();
+		if (session.stopping || isBotDeleting(bot.id)) throw new StopRequested();
 
 		if (bot.runtime === "python") {
 			const virtualenv = path.join(directory, ".venv");
@@ -288,7 +415,7 @@ const launch = async (bot: Bot, session: Session) => {
 		}
 
 		const run = buildRunCommand(bot, entrypoint, directory);
-		appendSystemLog(bot.id, `$ ${run.display}`);
+		void appendSystemLog(bot.id, `$ ${run.display}`);
 		const child = spawn(run.command, run.args, {
 			cwd: directory,
 			env: environment,
@@ -303,26 +430,34 @@ const launch = async (bot: Bot, session: Session) => {
 		child.once("spawn", () => {
 			if (sessions.get(bot.id) !== session) return;
 			session.starting = false;
-			void store.updateBotStatus(bot.id, {
-				status: "running",
-				last_error: null,
-				exit_code: null,
-				started_at: new Date(),
-			});
+			session.spawnedAt = Date.now();
+			if (!isBotDeleting(bot.id)) {
+				void store.updateBotStatus(bot.id, {
+					status: "running",
+					last_error: null,
+					exit_code: null,
+					started_at: new Date(),
+				});
+			}
 		});
 		child.on("error", (error) => {
 			if (session.current === child) session.current = null;
 			if (session.child === child) session.child = null;
 			session.starting = false;
-			void appendSystemLog(bot.id, `process error: ${error.message}`);
+			const safeMessage = redact(error.message);
+			void appendSystemLog(bot.id, `process error: ${safeMessage}`);
 			if (sessions.get(bot.id) === session) {
 				sessions.delete(bot.id);
-				void store.updateBotStatus(bot.id, {
-					status: "error",
-					last_error: `Could not start the bot: ${error.message}`,
-					exit_code: null,
-					started_at: null,
-				});
+				if (!isBotDeleting(bot.id)) {
+					void store
+						.updateBotStatus(bot.id, {
+							status: "error",
+							last_error: `Could not start the bot: ${safeMessage}`,
+							exit_code: null,
+							started_at: null,
+						})
+						.then(() => scheduleAutoRestart(bot.id, 1, session));
+				}
 			}
 		});
 		child.on("exit", (code, signal) => {
@@ -331,40 +466,54 @@ const launch = async (bot: Bot, session: Session) => {
 			if (session.current === child) session.current = null;
 			if (session.child === child) session.child = null;
 			session.starting = false;
-			appendSystemLog(
+			void appendSystemLog(
 				bot.id,
 				`process exited (${signal ? `signal ${signal}` : `code ${code}`})`,
 			);
 			if (sessions.get(bot.id) === session) {
 				sessions.delete(bot.id);
-				void store.updateBotStatus(bot.id, finalStatus(session, code, signal));
+				if (!isBotDeleting(bot.id)) {
+					void store
+						.updateBotStatus(bot.id, finalStatus(session, code, signal))
+						.then(() => scheduleAutoRestart(bot.id, code, session));
+				}
 			}
 		});
 	} catch (error) {
-		const message = error instanceof Error ? error.message : String(error);
+		const rawMessage = error instanceof Error ? error.message : String(error);
+		const safeMessage = redact(rawMessage);
 		session.starting = false;
 		if (sessions.get(bot.id) === session) sessions.delete(bot.id);
-		if (error instanceof StopRequested || session.stopping) {
-			appendSystemLog(bot.id, "bot stopped before it started");
-			await store.updateBotStatus(bot.id, {
-				status: "stopped",
-				desired_state: "stopped",
-				last_error: null,
-				exit_code: null,
-				started_at: null,
-			});
+		if (
+			error instanceof StopRequested ||
+			session.stopping ||
+			isBotDeleting(bot.id)
+		) {
+			void appendSystemLog(bot.id, "bot stopped before it started");
+			if (!isBotDeleting(bot.id)) {
+				await store.updateBotStatus(bot.id, {
+					status: "stopped",
+					desired_state: "stopped",
+					last_error: null,
+					exit_code: null,
+					started_at: null,
+				});
+			}
 			return;
 		}
-		appendSystemLog(bot.id, `start failed: ${message}`);
+		void appendSystemLog(bot.id, `start failed: ${safeMessage}`);
 		await store.updateBotStatus(bot.id, {
 			status: "error",
-			last_error: message,
+			last_error: safeMessage,
 			started_at: null,
 		});
+		await scheduleAutoRestart(bot.id, 1, session);
 	}
 };
 
-export const startBot = async (bot: Bot) => {
+export const startBot = async (bot: Bot, consecutiveFailures = 0) => {
+	if (isBotDeleting(bot.id)) return;
+	clearPendingRestart(bot.id);
 	const existing = sessions.get(bot.id);
 	if (existing && (existing.child || existing.starting)) return;
 
@@ -374,6 +523,8 @@ export const startBot = async (bot: Bot) => {
 		stopping: false,
 		starting: true,
 		shutdown: false,
+		spawnedAt: null,
+		consecutiveFailures,
 	};
 	sessions.set(bot.id, session);
 	await store.updateBotStatus(bot.id, {
@@ -416,8 +567,13 @@ const terminate = async (child: ChildProcess) => {
 };
 
 export const stopBot = async (id: string) => {
+	clearPendingRestart(id);
 	const session = sessions.get(id);
-	await store.updateBotStatus(id, { desired_state: "stopped" });
+	killExecsForBot(id);
+
+	if (!isBotDeleting(id)) {
+		await store.updateBotStatus(id, { desired_state: "stopped" });
+	}
 
 	if (session) {
 		session.stopping = true;
@@ -425,20 +581,29 @@ export const stopBot = async (id: string) => {
 		if (current) {
 			await terminate(current);
 		} else {
-			await sleep(200);
+			for (let i = 0; i < 15 && session.starting; i++) {
+				await sleep(100);
+				if (session.current) {
+					await terminate(session.current);
+					break;
+				}
+			}
 		}
 		if (sessions.get(id) === session && !session.child && !session.starting) {
 			sessions.delete(id);
 		}
 	}
-	await store.updateBotStatus(id, {
-		status: "stopped",
-		desired_state: "stopped",
-		exit_code: null,
-		last_error: null,
-		started_at: null,
-	});
-	appendSystemLog(id, "bot stopped");
+
+	if (!isBotDeleting(id)) {
+		await store.updateBotStatus(id, {
+			status: "stopped",
+			desired_state: "stopped",
+			exit_code: null,
+			last_error: null,
+			started_at: null,
+		});
+		void appendSystemLog(id, "bot stopped");
+	}
 };
 
 export const restartBot = async (bot: Bot) => {
@@ -447,16 +612,79 @@ export const restartBot = async (bot: Bot) => {
 	if (fresh) await startBot(fresh);
 };
 
+export const startAllBots = async () => {
+	const bots = await store.listBots();
+	let started = 0;
+	for (const bot of bots) {
+		if (bot.status === "stopped" || bot.status === "error") {
+			await startBot(bot);
+			started += 1;
+		}
+	}
+	return { total: bots.length, started };
+};
+
+export const stopAllRunningBots = async () => {
+	const bots = await store.listBots();
+	let stopped = 0;
+	for (const bot of bots) {
+		if (
+			bot.status === "running" ||
+			bot.status === "starting" ||
+			pendingRestarts.has(bot.id)
+		) {
+			await stopBot(bot.id);
+			stopped += 1;
+		}
+	}
+	return { total: bots.length, stopped };
+};
+
+export const restartAllRunningBots = async () => {
+	const bots = await store.listBots();
+	let restarted = 0;
+	for (const bot of bots) {
+		if (bot.status === "running" || bot.status === "starting") {
+			await restartBot(bot);
+			restarted += 1;
+		}
+	}
+	return { total: bots.length, restarted };
+};
+
 export const removeBot = async (id: string) => {
-	await stopBot(id);
-	await flushLogs(id);
-	await rm(botRoot(id), {
-		recursive: true,
-		force: true,
-		maxRetries: 5,
-		retryDelay: 100,
-	});
-	await store.deleteBotRow(id);
+	markDeleting(id);
+	clearPendingRestart(id);
+	try {
+		killExecsForBot(id);
+		await stopBot(id);
+		await flushLogs(id);
+		invalidateRedactor(id);
+		await shredAndRemoveDir(botRoot(id));
+		await store.deleteBotRow(id);
+	} finally {
+		unmarkDeleting(id);
+	}
+};
+
+/** Shreds and removes any orphaned service directories on disk not present in PostgreSQL. */
+export const sweepOrphanedBotDirs = async () => {
+	try {
+		const validIds = new Set(await store.listBotIds());
+		const entries = await readdir(env.botsDir, { withFileTypes: true }).catch(
+			() => [],
+		);
+		for (const entry of entries) {
+			if (!entry.isDirectory()) continue;
+			if (!validIds.has(entry.name)) {
+				await shredAndRemoveDir(path.join(env.botsDir, entry.name)).catch(
+					() => {},
+				);
+			}
+		}
+	} catch (error) {
+		console.error("[dockyard] orphan cleanup failed:", error);
+	}
 };
 
 export const resumeBots = async () => {
@@ -470,10 +698,14 @@ export const resumeBots = async () => {
 };
 
 export const stopAllBots = async () => {
+	for (const id of [...pendingRestarts.keys()]) {
+		clearPendingRestart(id);
+	}
 	const running = [...sessions.entries()];
 	for (const [id, session] of running) {
 		session.stopping = true;
 		session.shutdown = true;
+		killExecsForBot(id);
 		if (session.current) signalChild(session.current, "SIGTERM");
 		console.log(`[dockyard] stopping bot ${id}`);
 	}

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, ShieldCheck } from "lucide-react";
 import { api, ApiError } from "../api";
 import type { LoginResult } from "../types";
 import { BrandMark } from "./Brand";
@@ -123,12 +123,18 @@ export const Login = ({
 					</Button>
 				</form>
 
-				<p
+				<div
 					style={{ animationDelay: "180ms" }}
-					className="mt-6 animate-fade-up text-center text-[10.5px] text-zinc-600"
+					className="mt-6 flex animate-fade-up flex-col items-center gap-2 text-center"
 				>
-					{appName} v{version} · self-hosted
-				</p>
+					<span className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/20 bg-violet-500/[0.08] px-2.5 py-1 text-[10.5px] font-medium text-violet-200/90">
+						<ShieldCheck className="size-3 text-violet-300" />
+						Private workspace · AES-256-GCM encrypted vault
+					</span>
+					<p className="text-[10.5px] text-zinc-600">
+						{appName} v{version} · self-hosted
+					</p>
+				</div>
 			</div>
 		</div>
 	);

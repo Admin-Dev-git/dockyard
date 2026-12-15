@@ -21,7 +21,8 @@ const main = async () => {
 	await waitForDatabase();
 	await ensureSchema();
 
-	const { resumeBots } = await import("./bots/runner");
+	const { resumeBots, sweepOrphanedBotDirs } = await import("./bots/runner");
+	await sweepOrphanedBotDirs();
 	await resumeBots();
 
 	const server = http.createServer(async (req, res) => {

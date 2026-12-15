@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { rename, rm } from "node:fs/promises";
+import { chmod, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { HttpError } from "../http";
-import { appendSystemLog, rotateLog } from "./log";
+import { appendSystemLog, getRedactor, isBotDeleting, rotateLog } from "./log";
 import { startBot, stopBot } from "./runner";
 import {
 	assertGitUrl,
@@ -60,6 +60,7 @@ export const upgradeBot = async (bot: Bot): Promise<Bot> => {
 		if (existsSync(current)) await rename(current, backup);
 		try {
 			await rename(staging, current);
+			await chmod(current, 0o700).catch(() => {});
 		} catch (error) {
 			if (existsSync(backup)) {
 				await rename(backup, current).catch(() => {});
@@ -81,12 +82,15 @@ export const upgradeBot = async (bot: Bot): Promise<Bot> => {
 		return fresh;
 	} catch (error) {
 		await rm(staging, { recursive: true, force: true }).catch(() => {});
-		if (stopped) {
+		if (stopped && !isBotDeleting(bot.id)) {
 			const fresh = await store.getBot(bot.id);
 			if (fresh) await startBot(fresh);
 		}
-		const message = error instanceof Error ? error.message : String(error);
-		appendSystemLog(bot.id, `upgrade failed: ${message}`);
+		const redactor = await getRedactor(bot.id);
+		const message = redactor(
+			error instanceof Error ? error.message : String(error),
+		);
+		void appendSystemLog(bot.id, `upgrade failed: ${message}`);
 		throw error;
 	}
 };

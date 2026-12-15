@@ -2,17 +2,26 @@ import { useEffect, useState } from "react";
 import {
 	ArrowUpCircle,
 	ChevronDown,
+	Database,
 	Globe2,
+	LayoutGrid,
 	Layers,
 	Loader2,
+	Lock,
 	LogOut,
+	Menu,
+	Network,
 	Plus,
 	RefreshCw,
+	Search,
+	ShieldCheck,
 	X,
+	Zap,
 } from "lucide-react";
 import { api, ApiError } from "../api";
 import type {
 	Bot as BotType,
+	BotStatus,
 	Runtime,
 	RuntimeInfo,
 	SessionInfo,
@@ -21,9 +30,17 @@ import { cx } from "../format";
 import { STATUS_META } from "../runtime";
 import { BrandMark } from "./Brand";
 import { BotPanel } from "./BotPanel";
-import { CreateBotForm } from "./CreateBotForm";
+import { DatabasePage } from "./DatabasePage";
+import { NewServicePage } from "./NewServicePage";
+import { ProjectCanvas } from "./ProjectCanvas";
+import { RunnerPage } from "./RunnerPage";
+import { SecurityPage } from "./SecurityPage";
 import { ServiceCard } from "./ServiceCard";
 import { Button, IconButton, RuntimeBadge } from "./ui";
+
+type Page = "services" | "runner" | "new" | "database" | "security";
+type ViewMode = "canvas" | "grid";
+type StatusFilter = "all" | BotStatus;
 
 export const Dashboard = ({
 	info,
@@ -39,8 +56,12 @@ export const Dashboard = ({
 		null,
 	);
 	const [error, setError] = useState<string | null>(null);
-	const [showForm, setShowForm] = useState(false);
+	const [page, setPage] = useState<Page>("services");
+	const [viewMode, setViewMode] = useState<ViewMode>("canvas");
+	const [search, setSearch] = useState("");
+	const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 	const [selectedId, setSelectedId] = useState<string | null>(null);
+	const [mobileMenu, setMobileMenu] = useState(false);
 	const [loggingOut, setLoggingOut] = useState(false);
 	const [upgradingAll, setUpgradingAll] = useState(false);
 	const [notice, setNotice] = useState<{
@@ -99,15 +120,17 @@ export const Dashboard = ({
 	useEffect(() => {
 		const onKey = (event: KeyboardEvent) => {
 			if (event.key !== "Escape") return;
-			if (showForm) {
-				setShowForm(false);
+			if (mobileMenu) {
+				setMobileMenu(false);
+			} else if (page !== "services") {
+				setPage("services");
 			} else if (selectedId) {
 				setSelectedId(null);
 			}
 		};
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
-	}, [showForm, selectedId]);
+	}, [page, selectedId, mobileMenu]);
 
 	const logout = async () => {
 		setLoggingOut(true);
@@ -167,6 +190,40 @@ export const Dashboard = ({
 				: current,
 		);
 
+	const openNewService = () => {
+		setSelectedId(null);
+		setMobileMenu(false);
+		setPage("new");
+	};
+
+	const openRunner = () => {
+		setSelectedId(null);
+		setMobileMenu(false);
+		setPage("runner");
+	};
+
+	const openDatabase = () => {
+		setSelectedId(null);
+		setMobileMenu(false);
+		setPage("database");
+	};
+
+	const openSecurity = () => {
+		setSelectedId(null);
+		setMobileMenu(false);
+		setPage("security");
+	};
+
+	const refreshBots = async () => {
+		setBots(await api.listBots());
+	};
+
+	const openServices = (botId?: string) => {
+		setMobileMenu(false);
+		setPage("services");
+		if (botId) setSelectedId(botId);
+	};
+
 	const running =
 		bots?.filter((bot) => bot.status === "running").length ?? 0;
 	const stopped =
@@ -174,77 +231,166 @@ export const Dashboard = ({
 	const failed =
 		bots?.filter((bot) => bot.status === "error").length ?? 0;
 	const gitCount = bots?.filter((bot) => bot.sourceType === "git").length ?? 0;
-	const selected = bots?.find((bot) => bot.id === selectedId) ?? null;
+	const selected =
+		page === "services"
+			? (bots?.find((bot) => bot.id === selectedId) ?? null)
+			: null;
 
-	return (
-		<div className="flex h-screen overflow-hidden bg-[#070709] text-zinc-300">
-			<aside className="hidden w-[248px] shrink-0 animate-fade-in flex-col border-r border-white/[0.06] bg-[#0a0a0d]/90 backdrop-blur-xl md:flex">
-				<div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-4">
-					<BrandMark />
-					<div className="min-w-0 flex-1">
-						<p className="truncate text-[13px] font-semibold text-zinc-100">
-							{info.appName}
-						</p>
-						<p className="truncate text-[10.5px] text-zinc-600">Personal</p>
-					</div>
-					<ChevronDown className="size-3.5 text-zinc-600 transition-transform duration-300 hover:translate-y-0.5" />
-				</div>
+	const filteredBots = (bots ?? []).filter((bot) => {
+		if (statusFilter !== "all" && bot.status !== statusFilter) return false;
+		const q = search.trim().toLowerCase();
+		if (!q) return true;
+		return (
+			bot.name.toLowerCase().includes(q) ||
+			bot.runtime.toLowerCase().includes(q) ||
+			bot.entrypoint.toLowerCase().includes(q) ||
+			(bot.gitUrl?.toLowerCase().includes(q) ?? false)
+		);
+	});
 
-				<div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
-					<p className="px-2 pb-2 text-[10px] font-medium uppercase tracking-[0.14em] text-zinc-600">
-						Project
+	const sidebarContent = (
+		<>
+			<div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-white/[0.06] px-4">
+				<BrandMark />
+				<div className="min-w-0 flex-1">
+					<p className="truncate text-[13px] font-semibold text-zinc-100">
+						{info.appName}
 					</p>
-					<div className="mb-5 flex items-center gap-2 rounded-lg border border-white/[0.05] bg-white/[0.03] px-2 py-1.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] transition-all duration-200 ease-out-expo hover:border-white/[0.12] hover:bg-white/[0.05]">
-						<span className="flex size-5 items-center justify-center rounded-md border border-white/[0.06] bg-gradient-to-br from-white/[0.08] to-white/[0.02] text-zinc-300">
-							<Layers className="size-3" />
-						</span>
-						<span className="min-w-0 flex-1 truncate text-[12.5px] text-zinc-300">
-							bots
-						</span>
-						<span className="text-[10.5px] text-zinc-600">
+					<p className="truncate text-[10.5px] text-zinc-500">
+						Private Workspace
+					</p>
+				</div>
+				<ChevronDown className="size-3.5 text-zinc-600" />
+			</div>
+
+			<div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
+				<p className="px-2 pb-1.5 text-[10px] font-medium uppercase tracking-[0.14em] text-zinc-600">
+					Workspace
+				</p>
+				<div className="mb-5 flex flex-col gap-0.5">
+					<button
+						type="button"
+						onClick={() => openServices()}
+						className={cx(
+							"flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-all duration-200",
+							page === "services"
+								? "bg-white/[0.08] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.07)]"
+								: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
+						)}
+					>
+						<Layers className="size-3.5 text-violet-300" />
+						<span className="flex-1 truncate">Services</span>
+						<span className="font-mono text-[10.5px] text-zinc-500">
 							{bots?.length ?? 0}
 						</span>
-					</div>
+					</button>
 
-					<div className="mb-1 flex items-center justify-between px-2">
-						<p className="text-[10px] font-medium uppercase tracking-[0.14em] text-zinc-600">
-							Services
+					<button
+						type="button"
+						onClick={openRunner}
+						className={cx(
+							"flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-all duration-200",
+							page === "runner"
+								? "bg-white/[0.08] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.07)]"
+								: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
+						)}
+					>
+						<Zap className="size-3.5 text-amber-300" />
+						<span className="flex-1 truncate">Bot Runner</span>
+						{running > 0 ? (
+							<span className="font-mono text-[10.5px] text-emerald-300">
+								{running} live
+							</span>
+						) : null}
+					</button>
+
+					<button
+						type="button"
+						disabled={!runtimes}
+						onClick={openNewService}
+						className={cx(
+							"flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-all duration-200 disabled:opacity-40",
+							page === "new"
+								? "bg-violet-500/15 text-violet-100 shadow-[inset_0_0_0_1px_rgba(167,139,250,0.3)]"
+								: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
+						)}
+					>
+						<Plus className="size-3.5 text-violet-300" />
+						<span className="flex-1 truncate">New Service</span>
+					</button>
+
+					<button
+						type="button"
+						onClick={openDatabase}
+						className={cx(
+							"flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-all duration-200",
+							page === "database"
+								? "bg-white/[0.08] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.07)]"
+								: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
+						)}
+					>
+						<Database className="size-3.5 text-sky-300" />
+						<span className="flex-1 truncate">Database Health</span>
+					</button>
+
+					<button
+						type="button"
+						onClick={openSecurity}
+						className={cx(
+							"flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-all duration-200",
+							page === "security"
+								? "bg-white/[0.08] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.07)]"
+								: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
+						)}
+					>
+						<ShieldCheck className="size-3.5 text-emerald-300" />
+						<span className="flex-1 truncate">Security & Vault</span>
+						<span className="rounded border border-emerald-400/20 bg-emerald-400/10 px-1 py-px text-[9px] font-medium text-emerald-300">
+							AES
+						</span>
+					</button>
+				</div>
+
+				<div className="mb-1.5 flex items-center justify-between px-2">
+					<p className="text-[10px] font-medium uppercase tracking-[0.14em] text-zinc-600">
+						Private Services
+					</p>
+					<IconButton
+						label="New service"
+						className="size-5"
+						disabled={!runtimes}
+						onClick={openNewService}
+					>
+						<Plus className="size-3" />
+					</IconButton>
+				</div>
+
+				<div className="flex flex-col gap-0.5">
+					{bots === null ? (
+						<>
+							<div className="shimmer h-8 animate-pulse rounded-lg" />
+							<div
+								style={{ animationDelay: "120ms" }}
+								className="shimmer h-8 animate-pulse rounded-lg"
+							/>
+						</>
+					) : bots.length === 0 ? (
+						<p className="px-2 py-2 text-[11px] text-zinc-600">
+							No services deployed
 						</p>
-						<IconButton
-							label="New service"
-							className="size-5"
-							disabled={!runtimes}
-							onClick={() => setShowForm(true)}
-						>
-							<Plus className="size-3" />
-						</IconButton>
-					</div>
-					<div className="flex flex-col gap-px">
-						{bots === null ? (
-							<>
-								<div className="shimmer h-7 animate-pulse rounded-md" />
-								<div
-									style={{ animationDelay: "120ms" }}
-									className="shimmer h-7 animate-pulse rounded-md"
-								/>
-							</>
-						) : bots.length === 0 ? (
-							<p className="px-2 py-1 text-[11px] text-zinc-600">
-								No services
-							</p>
-						) : (
-							bots.map((bot) => (
+					) : (
+						bots.map((bot) => {
+							const active = page === "services" && selectedId === bot.id;
+							return (
 								<button
 									key={bot.id}
 									type="button"
-									onClick={() => setSelectedId(bot.id)}
-									aria-current={
-										selectedId === bot.id ? "true" : undefined
-									}
+									onClick={() => openServices(bot.id)}
+									aria-current={active ? "true" : undefined}
 									className={cx(
 										"group relative flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-all duration-200 ease-out-expo hover:translate-x-0.5 focus-visible:outline-2 focus-visible:outline-violet-400/60 active:scale-[0.98]",
-										selectedId === bot.id
-											? "bg-white/[0.07] text-zinc-50 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
+										active
+											? "bg-white/[0.08] text-zinc-50 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.07)]"
 											: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
 									)}
 								>
@@ -252,15 +398,14 @@ export const Dashboard = ({
 										aria-hidden
 										className={cx(
 											"absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-gradient-to-b from-violet-400 to-fuchsia-400 transition-all duration-300 ease-out-expo",
-											selectedId === bot.id
-												? "scale-y-100 opacity-100"
-												: "scale-y-0 opacity-0",
+											active ? "scale-y-100 opacity-100" : "scale-y-0 opacity-0",
 										)}
 									/>
 									<RuntimeBadge runtime={bot.runtime} size="sm" />
-									<span className="min-w-0 flex-1 truncate text-[12.5px]">
+									<span className="min-w-0 flex-1 truncate text-[12px]">
 										{bot.name}
 									</span>
+									<Lock className="size-2.5 shrink-0 text-zinc-600" />
 									<span className="relative flex size-1.5 shrink-0">
 										{bot.status === "running" ? (
 											<span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60" />
@@ -273,67 +418,121 @@ export const Dashboard = ({
 										/>
 									</span>
 								</button>
-							))
-						)}
-					</div>
+							);
+						})
+					)}
+				</div>
+			</div>
 
-					<button
-						type="button"
-						disabled={!runtimes}
-						onClick={() => setShowForm(true)}
-						className="group mt-2 flex w-full items-center gap-2 rounded-lg border border-dashed border-white/[0.08] px-2 py-1.5 text-[11.5px] text-zinc-500 transition-all duration-200 ease-out-expo hover:-translate-y-px hover:border-violet-400/40 hover:bg-violet-400/[0.05] hover:text-violet-200 focus-visible:outline-2 focus-visible:outline-violet-400/60 active:translate-y-0 active:scale-[0.98] disabled:opacity-40"
+			<div className="shrink-0 border-t border-white/[0.06] bg-white/[0.01] p-2.5">
+				<div className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5 transition-colors duration-200 hover:bg-white/[0.03]">
+					<span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/80 to-fuchsia-500/60 text-[10px] font-semibold text-white uppercase shadow-[0_6px_16px_-6px_rgba(196,82,252,0.7)] ring-1 ring-white/20">
+						{info.username?.slice(0, 2) ?? "??"}
+					</span>
+					<div className="min-w-0 flex-1">
+						<p className="truncate text-[12px] font-medium text-zinc-300">
+							{info.username}
+						</p>
+						<p className="truncate text-[10px] text-zinc-600">
+							{info.appName} v{info.version}
+						</p>
+					</div>
+					<IconButton
+						label="Sign out"
+						disabled={loggingOut}
+						onClick={logout}
 					>
-						<Plus className="size-3.5 transition-transform duration-300 ease-out-expo group-hover:rotate-90" />{" "}
-						New service
-					</button>
+						{loggingOut ? (
+							<Loader2 className="size-3.5 animate-spin" />
+						) : (
+							<LogOut className="size-3.5" />
+						)}
+					</IconButton>
 				</div>
+			</div>
+		</>
+	);
 
-				<div className="shrink-0 border-t border-white/[0.06] bg-white/[0.01] p-2.5">
-					<div className="flex items-center gap-2.5 rounded-lg px-1.5 py-1.5 transition-colors duration-200 hover:bg-white/[0.03]">
-						<span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-violet-500/80 to-fuchsia-500/60 text-[10px] font-semibold text-white uppercase shadow-[0_6px_16px_-6px_rgba(196,82,252,0.7)] ring-1 ring-white/20">
-							{info.username?.slice(0, 2) ?? "??"}
-						</span>
-						<div className="min-w-0 flex-1">
-							<p className="truncate text-[12px] font-medium text-zinc-300">
-								{info.username}
-							</p>
-							<p className="truncate text-[10px] text-zinc-600">
-								{info.appName} v{info.version}
-							</p>
-						</div>
-						<IconButton
-							label="Sign out"
-							disabled={loggingOut}
-							onClick={logout}
-						>
-							{loggingOut ? (
-								<Loader2 className="size-3.5 animate-spin" />
-							) : (
-								<LogOut className="size-3.5" />
-							)}
-						</IconButton>
-					</div>
-				</div>
+	return (
+		<div className="flex h-screen overflow-hidden bg-[#08080c] text-zinc-300">
+			{/* Desktop Sidebar */}
+			<aside className="hidden w-[252px] shrink-0 animate-fade-in flex-col border-r border-white/[0.06] bg-[#0b0c12]/95 backdrop-blur-xl md:flex">
+				{sidebarContent}
 			</aside>
 
+			{/* Mobile Drawer */}
+			{mobileMenu ? (
+				<div className="fixed inset-0 z-50 flex md:hidden">
+					<div
+						className="fixed inset-0 bg-black/70 backdrop-blur-sm"
+						onClick={() => setMobileMenu(false)}
+					/>
+					<aside className="relative z-10 flex w-[264px] flex-col border-r border-white/[0.08] bg-[#0b0c12]">
+						{sidebarContent}
+					</aside>
+				</div>
+			) : null}
+
 			<div className="flex min-w-0 flex-1 flex-col">
-				<header className="relative z-10 flex h-14 shrink-0 items-center gap-3 border-b border-white/[0.06] bg-[#070709]/80 px-4 shadow-[0_12px_32px_-24px_rgba(0,0,0,0.9)] backdrop-blur-xl sm:px-5">
+				<header className="relative z-10 flex h-14 shrink-0 items-center gap-3 border-b border-white/[0.06] bg-[#08080c]/85 px-4 backdrop-blur-xl sm:px-5">
+					<IconButton
+						label="Open menu"
+						className="md:hidden"
+						onClick={() => setMobileMenu(true)}
+					>
+						<Menu className="size-4" />
+					</IconButton>
+
 					<div className="flex min-w-0 items-center gap-2 md:hidden">
 						<BrandMark />
 						<span className="truncate text-[13px] font-semibold text-zinc-100">
 							{info.appName}
 						</span>
 					</div>
+
 					<div className="hidden items-center gap-2 text-[12.5px] md:flex">
-						<span className="text-zinc-500">Personal</span>
+						<button
+							type="button"
+							onClick={() => openServices()}
+							className="text-zinc-500 transition-colors hover:text-zinc-200"
+						>
+							Personal
+						</button>
 						<span className="text-zinc-700">/</span>
-						<span className="font-medium text-zinc-200">bots</span>
+						<button
+							type="button"
+							onClick={() => openServices()}
+							className="font-medium text-zinc-200 hover:text-white"
+						>
+							bots
+						</button>
+						{page !== "services" ? (
+							<>
+								<span className="text-zinc-700">/</span>
+								<span className="font-medium text-violet-200">
+									{page === "new"
+										? "new-service"
+										: page === "runner"
+											? "bot-runner"
+											: page === "database"
+												? "db-health"
+												: "security"}
+								</span>
+							</>
+						) : null}
 						<span className="mx-1 h-4 w-px bg-white/[0.07]" />
-						<div className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-white/[0.07] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-400 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] transition-all duration-200 ease-out-expo hover:border-white/[0.16] hover:bg-white/[0.05] hover:text-zinc-200">
-							<Globe2 className="size-3 text-emerald-400/80" />
+						<div className="inline-flex cursor-default items-center gap-1.5 rounded-full border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] text-zinc-300">
+							<Globe2 className="size-3 text-emerald-400" />
 							production
-							<ChevronDown className="size-3 text-zinc-600" />
 						</div>
+						<button
+							type="button"
+							onClick={openSecurity}
+							className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/20 bg-violet-500/[0.07] px-2.5 py-1 text-[11px] text-violet-200 transition-colors hover:border-violet-400/35 hover:bg-violet-500/[0.14]"
+						>
+							<ShieldCheck className="size-3 text-violet-300" />
+							Encrypted Vault
+						</button>
 					</div>
 
 					<div className="ml-auto flex items-center gap-2">
@@ -361,7 +560,8 @@ export const Dashboard = ({
 							</span>
 						</span>
 						<Button
-							variant="gradient"
+							variant="secondary"
+							size="sm"
 							disabled={gitCount === 0 || upgradingAll}
 							busy={upgradingAll}
 							title={
@@ -373,170 +573,267 @@ export const Dashboard = ({
 							}
 							onClick={upgradeAll}
 						>
-							{!upgradingAll ? (
-								<ArrowUpCircle className="size-3.5 transition-transform duration-300 ease-out-expo group-hover/btn:-translate-y-0.5" />
-							) : null}
+							{!upgradingAll ? <ArrowUpCircle className="size-3.5" /> : null}
 							<span className="hidden sm:inline">Upgrade all</span>
 						</Button>
 						<Button
+							variant="gradient"
+							size="sm"
 							disabled={!runtimes}
-							onClick={() => setShowForm(true)}
+							onClick={openNewService}
 						>
-							<Plus className="size-3.5 transition-transform duration-300 ease-out-expo group-hover/btn:rotate-90" />
+							<Plus className="size-3.5" />
 							<span className="hidden sm:inline">New service</span>
 							<span className="sm:hidden">New</span>
 						</Button>
-						<IconButton
-							label="Sign out"
-							className="md:hidden"
-							disabled={loggingOut}
-							onClick={logout}
-						>
-							{loggingOut ? (
-								<Loader2 className="size-3.5 animate-spin" />
-							) : (
-								<LogOut className="size-3.5" />
-							)}
-						</IconButton>
 					</div>
 				</header>
 
 				<div className="flex min-h-0 flex-1">
 					<main className="rail-grid min-w-0 flex-1 overflow-y-auto">
-						<div className="mx-auto w-full max-w-5xl animate-fade-in px-4 pb-16 pt-7 sm:px-7">
-							<div className="mb-6 flex flex-wrap items-end justify-between gap-3">
-								<div>
-									<div className="flex items-center gap-2">
-										<h1 className="text-[22px] font-semibold tracking-tight text-white">
-											Bots
-										</h1>
-										<span
-											key={bots?.length ?? 0}
-											className="animate-pop-in rounded-full border border-violet-400/25 bg-violet-400/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-violet-300"
-										>
-											{bots?.length ?? 0}
-										</span>
+						{page === "new" && runtimes ? (
+							<NewServicePage
+								runtimes={runtimes}
+								onCreated={(bot) => {
+									setBots((current) => [bot, ...(current ?? [])]);
+									setPage("services");
+									setSelectedId(bot.id);
+								}}
+								onBack={() => setPage("services")}
+							/>
+						) : page === "runner" ? (
+							<RunnerPage
+								bots={bots}
+								runtimes={runtimes}
+								onChanged={updateBot}
+								onRefresh={refreshBots}
+								onInspect={(id) => openServices(id)}
+								onCreateNew={openNewService}
+							/>
+						) : page === "database" ? (
+							<DatabasePage onBack={() => setPage("services")} />
+						) : page === "security" ? (
+							<SecurityPage
+								runtimes={runtimes}
+								onBack={() => setPage("services")}
+							/>
+						) : (
+							<div className="mx-auto w-full max-w-6xl animate-fade-in px-4 pb-16 pt-7 sm:px-7">
+								{/* Top Summary & Controls */}
+								<div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+									<div>
+										<div className="flex items-center gap-2.5">
+											<h1 className="text-[22px] font-semibold tracking-tight text-white">
+												Project Architecture
+											</h1>
+											<span
+												key={bots?.length ?? 0}
+												className="animate-pop-in rounded-full border border-violet-400/25 bg-violet-400/[0.08] px-2 py-0.5 text-[10.5px] font-medium text-violet-300"
+											>
+												{bots?.length ?? 0}
+											</span>
+										</div>
+										<p className="mt-1 text-[12.5px] text-zinc-500">
+											{summaryText(bots)}
+										</p>
 									</div>
-									<p className="mt-1 text-[12.5px] text-zinc-500">
-										{summaryText(bots)}
-									</p>
+
 									{bots && bots.length > 0 ? (
-										<div className="mt-3 flex flex-wrap items-center gap-1.5">
-											<StatChip
-												label="Running"
-												count={running}
-												dotClass="bg-emerald-400"
-												activeClass="border-emerald-400/20 bg-emerald-400/[0.06] text-emerald-200"
-											/>
-											<StatChip
-												label="Stopped"
-												count={stopped}
-												dotClass="bg-zinc-500"
-												activeClass="border-white/[0.1] bg-white/[0.04] text-zinc-300"
-											/>
-											<StatChip
-												label="Failed"
-												count={failed}
-												dotClass="bg-rose-400"
-												activeClass="border-rose-400/20 bg-rose-400/[0.06] text-rose-200"
-											/>
+										<div className="flex flex-wrap items-center gap-2">
+											<div className="relative">
+												<Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-zinc-500" />
+												<input
+													value={search}
+													onChange={(event) => setSearch(event.target.value)}
+													placeholder="Filter services…"
+													className="h-8 w-44 rounded-lg border border-white/[0.08] bg-[#0d0e14] pl-8 pr-3 text-xs text-zinc-200 placeholder:text-zinc-600 focus:border-violet-400/50 focus:outline-none sm:w-52"
+												/>
+											</div>
+
+											<div className="inline-flex rounded-lg border border-white/[0.08] bg-[#0d0e14] p-0.5">
+												<button
+													type="button"
+													onClick={() => setViewMode("canvas")}
+													className={cx(
+														"inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+														viewMode === "canvas"
+															? "bg-white/[0.1] text-white"
+															: "text-zinc-500 hover:text-zinc-200",
+													)}
+												>
+													<Network className="size-3.5" /> Canvas
+												</button>
+												<button
+													type="button"
+													onClick={() => setViewMode("grid")}
+													className={cx(
+														"inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors",
+														viewMode === "grid"
+															? "bg-white/[0.1] text-white"
+															: "text-zinc-500 hover:text-zinc-200",
+													)}
+												>
+													<LayoutGrid className="size-3.5" /> Grid
+												</button>
+											</div>
 										</div>
 									) : null}
 								</div>
-							</div>
 
-							{notice ? (
-								<div
-									className={cx(
-										"mb-4 flex animate-slide-down items-start gap-3 rounded-xl border px-3.5 py-2.5 text-[11.5px] shadow-lg",
-										notice.kind === "ok"
-											? "border-emerald-400/25 bg-emerald-400/[0.07] text-emerald-200 shadow-emerald-500/10"
-											: "border-rose-500/25 bg-rose-500/[0.08] text-rose-200 shadow-rose-500/10",
-									)}
-								>
-									<span className="min-w-0 flex-1 break-words">{notice.text}</span>
-									<button
-										type="button"
-										onClick={() => setNotice(null)}
-										aria-label="Dismiss"
-										className="shrink-0 rounded-md opacity-60 transition-all duration-300 ease-out-expo hover:rotate-90 hover:scale-110 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-white/50 active:scale-90"
-									>
-										<X className="size-3.5" />
-									</button>
-								</div>
-							) : null}
-
-							{error ? (
-								<div className="mb-4 flex animate-slide-down items-center gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-3.5 py-2.5 text-[11.5px] text-amber-200 shadow-lg shadow-amber-500/10">
-									<span className="min-w-0 flex-1 truncate">{error}</span>
-									<Button
-										variant="ghost"
-										size="sm"
-										onClick={() => window.location.reload()}
-									>
-										<RefreshCw className="size-3.5" /> Retry
-									</Button>
-								</div>
-							) : null}
-
-							{bots === null ? (
-								<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-									{[0, 1, 2, 3].map((item) => (
-										<div
-											key={item}
-											style={{ animationDelay: `${item * 90}ms` }}
-											className="shimmer h-[172px] animate-pulse rounded-xl border border-white/[0.06]"
+								{/* Interactive Status Filter Chips */}
+								{bots && bots.length > 0 ? (
+									<div className="mb-5 flex flex-wrap items-center gap-1.5">
+										<FilterChip
+											label="All"
+											count={bots.length}
+											active={statusFilter === "all"}
+											dotClass="bg-violet-400"
+											onClick={() => setStatusFilter("all")}
 										/>
-									))}
-								</div>
-							) : bots.length === 0 ? (
-								<div className="relative flex min-h-[440px] animate-fade-up flex-col items-center justify-center overflow-hidden rounded-2xl border border-dashed border-white/[0.09] bg-white/[0.01] px-6 py-14 text-center">
-									<span
-										aria-hidden
-										className="pointer-events-none absolute -top-24 left-1/2 size-72 -translate-x-1/2 animate-drift rounded-full bg-violet-500/15 blur-[80px]"
-									/>
-									<span
-										aria-hidden
-										className="pointer-events-none absolute -bottom-28 right-8 size-56 animate-drift-rev rounded-full bg-fuchsia-500/10 blur-[80px]"
-									/>
-									<div className="relative animate-float">
-										<BrandMark size="lg" />
+										<FilterChip
+											label="Running"
+											count={running}
+											active={statusFilter === "running"}
+											dotClass="bg-emerald-400"
+											onClick={() => setStatusFilter("running")}
+										/>
+										<FilterChip
+											label="Stopped"
+											count={stopped}
+											active={statusFilter === "stopped"}
+											dotClass="bg-zinc-500"
+											onClick={() => setStatusFilter("stopped")}
+										/>
+										<FilterChip
+											label="Failed"
+											count={failed}
+											active={statusFilter === "error"}
+											dotClass="bg-rose-400"
+											onClick={() => setStatusFilter("error")}
+										/>
 									</div>
-									<h2 className="relative mt-5 text-[15px] font-medium text-zinc-50">
-										No services yet
-									</h2>
-									<p className="relative mt-1.5 max-w-sm text-[12.5px] leading-relaxed text-zinc-500">
-										Deploy a Python, Go or Node bot by uploading files or
-										connecting a Git repository. It starts automatically.
-									</p>
-									<Button
-										size="lg"
-										className="relative mt-6"
-										disabled={!runtimes}
-										onClick={() => setShowForm(true)}
+								) : null}
+
+								{notice ? (
+									<div
+										className={cx(
+											"mb-4 flex animate-slide-down items-start gap-3 rounded-xl border px-3.5 py-2.5 text-[11.5px] shadow-lg",
+											notice.kind === "ok"
+												? "border-emerald-400/25 bg-emerald-400/[0.07] text-emerald-200 shadow-emerald-500/10"
+												: "border-rose-500/25 bg-rose-500/[0.08] text-rose-200 shadow-rose-500/10",
+										)}
 									>
-										<Plus className="size-3.5 transition-transform duration-300 ease-out-expo group-hover/btn:rotate-90" />{" "}
-										New service
-									</Button>
-								</div>
-							) : (
-								<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-									{bots.map((bot, index) => (
-										<ServiceCard
-											key={bot.id}
-											bot={bot}
-											selected={selectedId === bot.id}
-											onSelect={() => setSelectedId(bot.id)}
-											onChanged={updateBot}
-											style={{
-												animationDelay: `${Math.min(index, 8) * 55}ms`,
-											}}
-											className="animate-fade-up"
+										<span className="min-w-0 flex-1 break-words">
+											{notice.text}
+										</span>
+										<button
+											type="button"
+											onClick={() => setNotice(null)}
+											aria-label="Dismiss"
+											className="shrink-0 rounded-md opacity-60 transition-opacity hover:opacity-100"
+										>
+											<X className="size-3.5" />
+										</button>
+									</div>
+								) : null}
+
+								{error ? (
+									<div className="mb-4 flex animate-slide-down items-center gap-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-3.5 py-2.5 text-[11.5px] text-amber-200 shadow-lg shadow-amber-500/10">
+										<span className="min-w-0 flex-1 truncate">{error}</span>
+										<Button
+											variant="ghost"
+											size="sm"
+											onClick={() => window.location.reload()}
+										>
+											<RefreshCw className="size-3.5" /> Retry
+										</Button>
+									</div>
+								) : null}
+
+								{bots === null ? (
+									<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+										{[0, 1, 2].map((item) => (
+											<div
+												key={item}
+												style={{ animationDelay: `${item * 90}ms` }}
+												className="shimmer h-[184px] animate-pulse rounded-xl border border-white/[0.06]"
+											/>
+										))}
+									</div>
+								) : bots.length === 0 ? (
+									<div className="relative flex min-h-[440px] animate-fade-up flex-col items-center justify-center overflow-hidden rounded-2xl border border-dashed border-white/[0.1] bg-[#0a0b10]/70 px-6 py-14 text-center">
+										<span
+											aria-hidden
+											className="pointer-events-none absolute -top-24 left-1/2 size-72 -translate-x-1/2 animate-drift rounded-full bg-violet-500/15 blur-[80px]"
 										/>
-									))}
-								</div>
-							)}
-						</div>
+										<div className="relative animate-float">
+											<BrandMark size="lg" />
+										</div>
+										<h2 className="relative mt-5 text-[16px] font-semibold text-zinc-50">
+											Deploy your first private service
+										</h2>
+										<p className="relative mt-1.5 max-w-md text-[12.5px] leading-relaxed text-zinc-500">
+											Run Python, Go, or Node.js bots with AES-256-GCM encrypted
+											secrets, zero disk .env files, and automatic log redaction.
+										</p>
+										<Button
+											variant="gradient"
+											size="lg"
+											className="relative mt-6"
+											disabled={!runtimes}
+											onClick={openNewService}
+										>
+											<Plus className="size-4" /> New service
+										</Button>
+									</div>
+								) : filteredBots.length === 0 ? (
+									<div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-white/[0.08] bg-[#0a0b10]/50 px-6 py-14 text-center">
+										<p className="text-sm font-medium text-zinc-300">
+											No matching services
+										</p>
+										<p className="mt-1 text-xs text-zinc-500">
+											Try clearing your search or status filter.
+										</p>
+										<Button
+											variant="secondary"
+											size="sm"
+											className="mt-4"
+											onClick={() => {
+												setSearch("");
+												setStatusFilter("all");
+											}}
+										>
+											Reset filters
+										</Button>
+									</div>
+								) : viewMode === "canvas" ? (
+									<ProjectCanvas
+										bots={filteredBots}
+										runtimes={runtimes}
+										selectedId={selectedId}
+										onSelect={(id) => setSelectedId(id)}
+										onChanged={updateBot}
+										onCreateNew={openNewService}
+									/>
+								) : (
+									<div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+										{filteredBots.map((bot, index) => (
+											<ServiceCard
+												key={bot.id}
+												bot={bot}
+												selected={selectedId === bot.id}
+												onSelect={() => setSelectedId(bot.id)}
+												onChanged={updateBot}
+												style={{
+													animationDelay: `${Math.min(index, 8) * 45}ms`,
+												}}
+												className="animate-fade-up"
+											/>
+										))}
+									</div>
+								)}
+							</div>
+						)}
 					</main>
 
 					{selected ? (
@@ -563,77 +860,51 @@ export const Dashboard = ({
 					) : null}
 				</div>
 			</div>
-
-			{showForm && runtimes ? (
-				<div
-					className="fixed inset-0 z-50 flex animate-fade-in items-start justify-center overflow-y-auto bg-black/70 px-4 py-10 backdrop-blur-md sm:py-16"
-					onMouseDown={(event) => {
-						if (event.target === event.currentTarget) setShowForm(false);
-					}}
-				>
-					<div className="relative w-full max-w-2xl animate-scale-in overflow-hidden rounded-2xl border border-white/[0.09] bg-[#0c0c0f] shadow-[0_40px_120px_-24px_rgba(0,0,0,0.9),0_0_60px_-20px_rgba(139,92,246,0.35)] ring-1 ring-white/[0.06]">
-						<span
-							aria-hidden
-							className="pointer-events-none absolute inset-x-12 top-0 z-10 h-px bg-gradient-to-r from-transparent via-fuchsia-400/60 to-transparent"
-						/>
-						<CreateBotForm
-							runtimes={runtimes}
-							onCreated={(bot) => {
-								setBots((current) => [bot, ...(current ?? [])]);
-								setShowForm(false);
-								setSelectedId(bot.id);
-							}}
-							onCancel={() => setShowForm(false)}
-						/>
-					</div>
-				</div>
-			) : null}
 		</div>
 	);
 };
 
-const StatChip = ({
+const FilterChip = ({
 	label,
 	count,
+	active,
 	dotClass,
-	activeClass,
+	onClick,
 }: {
 	label: string;
 	count: number;
+	active: boolean;
 	dotClass: string;
-	activeClass: string;
+	onClick: () => void;
 }) => (
-	<span
+	<button
+		type="button"
+		onClick={onClick}
 		className={cx(
-			"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-all duration-300 ease-out-expo hover:-translate-y-px",
-			count > 0
-				? activeClass
-				: "border-white/[0.06] bg-white/[0.02] text-zinc-600",
+			"inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-all duration-200",
+			active
+				? "border-violet-400/40 bg-violet-500/[0.12] text-violet-100"
+				: "border-white/[0.07] bg-[#0d0e14] text-zinc-400 hover:border-white/[0.15] hover:text-zinc-200",
 		)}
 	>
 		<span className={cx("size-1.5 rounded-full", dotClass)} />
 		{label}
-		<span
-			key={count}
-			className="animate-pop-in font-mono text-[10.5px] opacity-80"
-		>
-			{count}
-		</span>
-	</span>
+		<span className="font-mono text-[10.5px] opacity-75">{count}</span>
+	</button>
 );
 
 const summaryText = (bots: BotType[] | null) => {
-	if (!bots) return "Loading services…";
+	if (!bots) return "Loading private services…";
 	const running = bots.filter((bot) => bot.status === "running").length;
 	const total = bots.length;
 	if (total === 0) {
-		return "Deploy Python, Go and Node bots as lightweight host processes.";
+		return "Private services with AES-256-GCM encryption and zero disk secrets.";
 	}
 	if (running === 0) {
-		return `${total} service${total === 1 ? "" : "s"}, none running.`;
+		return `${total} private service${total === 1 ? "" : "s"}, none running.`;
 	}
 	if (running === total) {
-		return `All ${total} service${total === 1 ? "" : "s"} running.`;
+		return `All ${total} private service${total === 1 ? "" : "s"} online.`;
 	}
-	return `${running} of ${total} services running.`;
+	return `${running} of ${total} private services online.`;
 };

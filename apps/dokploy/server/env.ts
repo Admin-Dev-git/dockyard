@@ -7,6 +7,7 @@ import { config } from "dotenv";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appDir = path.resolve(here, "..");
 
+config({ path: path.join(process.cwd(), ".env") });
 config({ path: path.join(appDir, ".env") });
 config({ path: path.resolve(appDir, "../../.env") });
 
@@ -95,7 +96,8 @@ if (role === "agent" && !agentToken) {
 
 const portInput =
 	readArg("--port") ||
-	process.env.PORT ||
+	(role === "agent" ? process.env.AGENT_PORT?.trim() : "") ||
+	process.env.PORT?.trim() ||
 	(agentFile.port ? String(agentFile.port) : "");
 
 export const env = {

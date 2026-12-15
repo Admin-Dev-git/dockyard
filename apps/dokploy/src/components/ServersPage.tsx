@@ -193,6 +193,7 @@ export const ServersPage = ({
 					? [
 							"# Option A — GitHub / Docker image (Dockerfile.agent at repo root):",
 							"DOCKYARD_ROLE=agent",
+							"AGENT_PORT=4001",
 							`PANEL_URL=${effectivePanel}`,
 							`AGENT_TOKEN=${effectiveToken}`,
 							"",
@@ -220,14 +221,14 @@ export const ServersPage = ({
 						"docker run -d --name dockyard-agent --restart unless-stopped \\",
 						"  -p 4001:4001 \\",
 						"  -e DOCKYARD_ROLE=agent \\",
-						"  -e PORT=4001 \\",
+						"  -e AGENT_PORT=4001 \\",
 						`  -e AGENT_TOKEN="${effectiveToken}" \\`,
 						"  -v dockyard-agent-data:/data/bots \\",
 						"  dockyard:local",
 					].join("\n")
 				: [
 						"# On your remote VPS inside the dockyard repo (after pnpm build):",
-						`DOCKYARD_ROLE=agent PORT=4001 AGENT_TOKEN="${effectiveToken}" \\`,
+						`DOCKYARD_ROLE=agent AGENT_PORT=4001 AGENT_TOKEN="${effectiveToken}" \\`,
 						"  BOTS_DIR=/var/lib/dockyard/bots \\",
 						"  node apps/dokploy/dist-server/agent.mjs",
 					].join("\n");

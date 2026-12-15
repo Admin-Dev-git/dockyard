@@ -29,7 +29,10 @@ export const env = {
 		process.env.APP_DESCRIPTION?.trim() || "Self-hosted bot runner",
 	username: (process.env.DASHBOARD_USERNAME?.trim() || "admin").toLowerCase(),
 	password: password || "admin",
-	postgresUrl: process.env.POSTGRES_URL ?? process.env.DATABASE_URL ?? "",
+	postgresUrl:
+		process.env.POSTGRES_URL?.trim() ||
+		process.env.DATABASE_URL?.trim() ||
+		"",
 	secret: process.env.BETTER_AUTH_SECRET?.trim() || "",
 	botsDir: path.resolve(
 		process.env.BOTS_DIR?.trim() ||

@@ -220,6 +220,7 @@ export const NewServicePage = ({
 	const [entrypoint, setEntrypoint] = useState("");
 	const [startCommand, setStartCommand] = useState("");
 	const [restartPolicy, setRestartPolicy] = useState<RestartPolicy>("on-failure");
+	const [syncEnvFile, setSyncEnvFile] = useState(true);
 	const [variables, setVariables] = useState<DraftVar[]>([]);
 	const [varKey, setVarKey] = useState("");
 	const [varValue, setVarValue] = useState("");
@@ -675,13 +676,21 @@ export const NewServicePage = ({
 			if (gitUrlForSubmit !== gitUrl) setGitUrl(gitUrlForSubmit);
 		}
 
-		const pendingVariables: EnvEntryInput[] = variables.map((item) => ({
-			key: item.key,
-			value: item.value,
-		}));
-		if (varKey.trim() && /^[A-Za-z_][A-Za-z0-9_]*$/.test(varKey.trim())) {
-			pendingVariables.push({ key: varKey.trim(), value: varValue });
+		const pendingMap = new Map<string, string>();
+		for (const item of variables) {
+			pendingMap.set(item.key, item.value);
 		}
+		if (rawEnvText.trim()) {
+			for (const entry of parseEnvLines(rawEnvText)) {
+				pendingMap.set(entry.key, entry.value);
+			}
+		}
+		if (varKey.trim() && /^[A-Za-z_][A-Za-z0-9_]*$/.test(varKey.trim())) {
+			pendingMap.set(varKey.trim(), varValue);
+		}
+		const pendingVariables: EnvEntryInput[] = [...pendingMap.entries()].map(
+			([key, value]) => ({ key, value }),
+		);
 
 		setBusy(true);
 		try {
@@ -716,6 +725,7 @@ export const NewServicePage = ({
 				runtime,
 				entrypoint: entrypoint.trim() || undefined,
 				startCommand: startCommand.trim() || undefined,
+				syncEnvFile,
 				restartPolicy,
 				variables: pendingVariables,
 				source,
@@ -1324,24 +1334,29 @@ export const NewServicePage = ({
 									placeholder={"BOT_TOKEN=...\nDATABASE_URL=..."}
 									className="font-mono text-xs"
 								/>
-								<div className="mt-2 flex justify-end gap-2">
-									<Button
-										size="sm"
-										variant="ghost"
-										onClick={() => {
-											setRawEnvText("");
-											setShowRawEnv(false);
-										}}
-									>
-										Cancel
-									</Button>
-									<Button
-										size="sm"
-										disabled={!rawEnvText.trim()}
-										onClick={importRawVariables}
-									>
-										Add to Encrypted List
-									</Button>
+								<div className="mt-2 flex items-center justify-between gap-2">
+									<span className="text-[10.5px] text-zinc-500">
+										Also auto-imported on deploy if left open
+									</span>
+									<div className="flex gap-2">
+										<Button
+											size="sm"
+											variant="ghost"
+											onClick={() => {
+												setRawEnvText("");
+												setShowRawEnv(false);
+											}}
+										>
+											Cancel
+										</Button>
+										<Button
+											size="sm"
+											disabled={!rawEnvText.trim()}
+											onClick={importRawVariables}
+										>
+											Add to Encrypted List
+										</Button>
+									</div>
 								</div>
 							</div>
 						) : null}
@@ -1457,6 +1472,25 @@ export const NewServicePage = ({
 								))}
 							</div>
 						) : null}
+
+						<label className="mt-4 flex cursor-pointer items-start gap-2.5 rounded-xl border border-white/[0.07] bg-[#090a0f] px-3 py-2.5">
+							<input
+								type="checkbox"
+								checked={syncEnvFile}
+								onChange={(event) => setSyncEnvFile(event.target.checked)}
+								className="mt-0.5 size-3.5 rounded border-white/20 accent-violet-500"
+							/>
+							<span className="text-[11px] leading-relaxed text-zinc-400">
+								<strong className="font-medium text-zinc-200">
+									Runtime .env bridge (recommended)
+								</strong>{" "}
+								— Syncs encrypted variables into an ephemeral{" "}
+								<code className="font-mono text-zinc-300">0600</code>{" "}
+								<code className="font-mono text-zinc-300">.env</code> file while
+								the bot runs so <code className="font-mono text-zinc-300">dotenv</code>{" "}
+								readers find them, then zero-shreds it on stop or delete.
+							</span>
+						</label>
 					</section>
 
 					{error ? <ErrorNote>{error}</ErrorNote> : null}
@@ -1510,12 +1544,22 @@ export const NewServicePage = ({
 							<div className="flex items-center justify-between px-3 py-2.5">
 								<dt className="text-zinc-500">Encrypted vars</dt>
 								<dd className="font-mono text-zinc-300">
-									{variables.length + (varKey.trim() ? 1 : 0)}
+									{
+										new Set([
+											...variables.map((v) => v.key),
+											...(rawEnvText.trim()
+												? parseEnvLines(rawEnvText).map((e) => e.key)
+												: []),
+											...(varKey.trim() ? [varKey.trim()] : []),
+										]).size
+									}
 								</dd>
 							</div>
 							<div className="flex items-center justify-between px-3 py-2.5">
-								<dt className="text-zinc-500">Disk .env files</dt>
-								<dd className="text-emerald-300">Disabled</dd>
+								<dt className="text-zinc-500">Runtime .env</dt>
+								<dd className="text-emerald-300">
+									{syncEnvFile ? "Ephemeral 0600" : "Memory only"}
+								</dd>
 							</div>
 						</dl>
 

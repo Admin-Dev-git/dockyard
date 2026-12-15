@@ -117,6 +117,7 @@ export const BotPanel = ({
 	);
 	const [editBranch, setEditBranch] = useState(bot.gitBranch ?? "");
 	const [editPolicy, setEditPolicy] = useState<RestartPolicy>(bot.restartPolicy);
+	const [editSyncEnv, setEditSyncEnv] = useState(bot.syncEnvFile);
 	const [savingSettings, setSavingSettings] = useState(false);
 	const [settingsSaved, setSettingsSaved] = useState(false);
 	const [settingsError, setSettingsError] = useState<string | null>(null);
@@ -127,6 +128,7 @@ export const BotPanel = ({
 		setEditStartCommand(bot.startCommand ?? "");
 		setEditBranch(bot.gitBranch ?? "");
 		setEditPolicy(bot.restartPolicy);
+		setEditSyncEnv(bot.syncEnvFile);
 	}, [
 		bot.id,
 		bot.name,
@@ -134,6 +136,7 @@ export const BotPanel = ({
 		bot.startCommand,
 		bot.gitBranch,
 		bot.restartPolicy,
+		bot.syncEnvFile,
 	]);
 
 	const meta = STATUS_META[bot.status] ?? STATUS_META.stopped;
@@ -222,6 +225,7 @@ export const BotPanel = ({
 				name: editName.trim(),
 				entrypoint: editEntrypoint.trim(),
 				startCommand: editStartCommand.trim(),
+				syncEnvFile: editSyncEnv,
 				restartPolicy: editPolicy,
 				...(bot.sourceType === "git" ? { gitBranch: editBranch.trim() } : {}),
 			});
@@ -572,6 +576,23 @@ export const BotPanel = ({
 										]}
 									/>
 								</Field>
+								<label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-white/[0.07] bg-[#090a0f] px-3 py-2.5">
+									<input
+										type="checkbox"
+										checked={editSyncEnv}
+										onChange={(event) => setEditSyncEnv(event.target.checked)}
+										className="mt-0.5 size-3.5 rounded border-white/20 accent-violet-500"
+									/>
+									<span className="text-[11px] leading-relaxed text-zinc-400">
+										<strong className="font-medium text-zinc-200">
+											Runtime .env bridge
+										</strong>{" "}
+										— Syncs variables into an ephemeral{" "}
+										<code className="font-mono text-zinc-300">0600</code>{" "}
+										<code className="font-mono text-zinc-300">.env</code> while
+										running and zero-shreds it when stopped or deleted.
+									</span>
+								</label>
 
 								{settingsError ? <ErrorNote>{settingsError}</ErrorNote> : null}
 								{settingsSaved ? (

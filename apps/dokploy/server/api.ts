@@ -196,6 +196,7 @@ const parseCreateInput = (body: unknown) => {
 		);
 	}
 	const restartPolicy = rawPolicy as RestartPolicy;
+	const syncEnvFile = input.syncEnvFile !== false;
 
 	if (sourceType === "git") {
 		return {
@@ -204,6 +205,7 @@ const parseCreateInput = (body: unknown) => {
 			entrypoint,
 			startCommand: startCommand || undefined,
 			envText,
+			syncEnvFile,
 			restartPolicy,
 			source: {
 				type: "git",
@@ -222,6 +224,7 @@ const parseCreateInput = (body: unknown) => {
 		entrypoint,
 		startCommand: startCommand || undefined,
 		envText,
+		syncEnvFile,
 		restartPolicy,
 		source: {
 			type: "files",
@@ -413,6 +416,7 @@ const route = async (
 						gitSshKey: sshKey,
 						gitToken,
 						env: input.envText,
+						syncEnvFile: input.syncEnvFile,
 						restartPolicy: input.restartPolicy,
 					});
 				} catch (error) {
@@ -455,6 +459,7 @@ const route = async (
 					entrypoint?: string;
 					startCommand?: string | null;
 					gitBranch?: string | null;
+					syncEnvFile?: boolean;
 					restartPolicy?: RestartPolicy;
 				} = {};
 				if (body.name !== undefined) {
@@ -493,6 +498,9 @@ const route = async (
 						);
 					}
 					patch.restartPolicy = rawPolicy as RestartPolicy;
+				}
+				if (typeof body.syncEnvFile === "boolean") {
+					patch.syncEnvFile = body.syncEnvFile;
 				}
 				try {
 					const updated = await store.updateBotSettings(id, patch);

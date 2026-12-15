@@ -38,6 +38,7 @@ export async function ensureSchema(): Promise<void> {
 			git_ssh_key text,
 			git_token text,
 			env text not null default '',
+			sync_env_file boolean not null default true,
 			restart_policy text not null default 'on-failure',
 			restart_count integer not null default 0,
 			status text not null default 'stopped',
@@ -52,6 +53,7 @@ export async function ensureSchema(): Promise<void> {
 	await sql`alter table bots add column if not exists start_command text`;
 	await sql`alter table bots add column if not exists git_ssh_key text`;
 	await sql`alter table bots add column if not exists git_token text`;
+	await sql`alter table bots add column if not exists sync_env_file boolean not null default true`;
 	await sql`alter table bots add column if not exists restart_policy text not null default 'on-failure'`;
 	await sql`alter table bots add column if not exists restart_count integer not null default 0`;
 	await sql`

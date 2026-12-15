@@ -46,20 +46,22 @@ export const insertBot = async (input: {
 	gitSshKey: string | null;
 	gitToken?: string | null;
 	env: string;
+	syncEnvFile?: boolean;
 	restartPolicy?: RestartPolicy;
 }): Promise<Bot> => {
 	const encryptedEnv = encryptSecret(input.env);
 	const encryptedKey = input.gitSshKey ? encryptSecret(input.gitSshKey) : null;
 	const encryptedToken = input.gitToken ? encryptSecret(input.gitToken) : null;
 	const policy = input.restartPolicy ?? "on-failure";
+	const syncEnv = input.syncEnvFile ?? true;
 	const [row] = await sql<BotRow[]>`
 		insert into bots (
 			id, name, runtime, source_type, entrypoint, start_command,
-			git_url, git_branch, git_ssh_key, git_token, env, restart_policy
+			git_url, git_branch, git_ssh_key, git_token, env, sync_env_file, restart_policy
 		)
 		values (${input.id}, ${input.name}, ${input.runtime}, ${input.sourceType},
 			${input.entrypoint}, ${input.startCommand}, ${input.gitUrl},
-			${input.gitBranch}, ${encryptedKey}, ${encryptedToken}, ${encryptedEnv}, ${policy})
+			${input.gitBranch}, ${encryptedKey}, ${encryptedToken}, ${encryptedEnv}, ${syncEnv}, ${policy})
 		returning *
 	`;
 	return toBot(row as BotRow);
@@ -135,6 +137,7 @@ export const updateBotSettings = async (
 		entrypoint?: string;
 		startCommand?: string | null;
 		gitBranch?: string | null;
+		syncEnvFile?: boolean;
 		restartPolicy?: RestartPolicy;
 	},
 ): Promise<Bot> => {
@@ -148,6 +151,8 @@ export const updateBotSettings = async (
 				then ${patch.startCommand ?? null} else start_command end,
 			git_branch = case when ${patch.gitBranch !== undefined}
 				then ${patch.gitBranch ?? null} else git_branch end,
+			sync_env_file = case when ${patch.syncEnvFile !== undefined}
+				then ${patch.syncEnvFile ?? true} else sync_env_file end,
 			restart_policy = case when ${patch.restartPolicy !== undefined}
 				then ${patch.restartPolicy ?? "on-failure"} else restart_policy end,
 			updated_at = now()

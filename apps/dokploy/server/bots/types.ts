@@ -31,6 +31,7 @@ export type BotRow = {
 	git_ssh_key: string | null;
 	git_token: string | null;
 	env: string;
+	sync_env_file: boolean;
 	restart_policy: RestartPolicy;
 	restart_count: number;
 	status: BotStatus;
@@ -57,6 +58,7 @@ export type Bot = {
 	variableCount: number;
 	encrypted: boolean;
 	visibility: "private";
+	syncEnvFile: boolean;
 	restartPolicy: RestartPolicy;
 	restartCount: number;
 	pid: number | null;
@@ -99,6 +101,7 @@ export const toBot = (row: BotRow): Bot => {
 		variableCount: variables.length,
 		encrypted: true,
 		visibility: "private",
+		syncEnvFile: row.sync_env_file ?? true,
 		restartPolicy: policy,
 		restartCount: row.restart_count ?? 0,
 		pid: null,

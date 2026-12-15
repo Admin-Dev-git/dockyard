@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, readdir } from "node:fs/promises";
+import { chmod, copyFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../env";
 import { killExecsForBot } from "./exec";
@@ -15,11 +15,13 @@ import {
 	unmarkDeleting,
 } from "./log";
 import {
+	buildMergedDotenv,
 	createRedactor,
 	envEntriesToRecord,
 	parseEnvEntries,
 	type SecretRedactor,
 	shredAndRemoveDir,
+	shredFile,
 } from "./secrets";
 import { botAppDir, botRoot } from "./source";
 import * as store from "./store";
@@ -371,6 +373,62 @@ const scheduleAutoRestart = async (
 	});
 };
 
+const envManagedMarker = (id: string) =>
+	path.join(botRoot(id), ".dockyard-env-managed");
+const envBackupPath = (id: string) =>
+	path.join(botRoot(id), ".env.repo-backup");
+
+/**
+ * Materializes an ephemeral mode-0600 app/.env while the bot is running so code
+ * using dotenv_values('.env') or load_dotenv(override=True) receives Vault secrets.
+ * Shredded immediately on stop, exit, or delete.
+ */
+const materializeRuntimeEnv = async (
+	bot: Bot,
+	vaultEnvText: string,
+	directory: string,
+) => {
+	if (!bot.syncEnvFile || !vaultEnvText.trim()) return;
+	const envFile = path.join(directory, ".env");
+	const marker = envManagedMarker(bot.id);
+	const backup = envBackupPath(bot.id);
+
+	let existingDotenv: string | null = null;
+	if (!existsSync(marker) && existsSync(envFile)) {
+		existingDotenv = await readFile(envFile, "utf8").catch(() => null);
+		await copyFile(envFile, backup).catch(() => {});
+		await chmod(backup, 0o600).catch(() => {});
+	} else if (existsSync(backup)) {
+		existingDotenv = await readFile(backup, "utf8").catch(() => null);
+	}
+
+	const merged = buildMergedDotenv(existingDotenv, vaultEnvText);
+	if (!merged) return;
+	await writeFile(marker, "1\n", { mode: 0o600 });
+	await writeFile(envFile, `${merged}\n`, { mode: 0o600 });
+	await chmod(envFile, 0o600).catch(() => {});
+};
+
+/** Zero-shreds the ephemeral runtime app/.env file and restores any original repo template. */
+export const shredRuntimeEnv = async (id: string) => {
+	const marker = envManagedMarker(id);
+	const backup = envBackupPath(id);
+	const envFile = path.join(botAppDir(id), ".env");
+	if (!existsSync(marker)) return;
+
+	if (existsSync(envFile)) {
+		await shredFile(envFile).catch(() => {});
+	}
+	if (existsSync(backup)) {
+		if (existsSync(botAppDir(id))) {
+			await copyFile(backup, envFile).catch(() => {});
+			await chmod(envFile, 0o600).catch(() => {});
+		}
+		await shredFile(backup).catch(() => {});
+	}
+	await rm(marker, { force: true }).catch(() => {});
+};
+
 const launch = async (bot: Bot, session: Session) => {
 	let redact: SecretRedactor = createRedactor();
 	try {
@@ -400,6 +458,7 @@ const launch = async (bot: Bot, session: Session) => {
 		}
 
 		const environment = buildEnvironment(bot.id, secrets.envText);
+		await materializeRuntimeEnv(bot, secrets.envText, directory);
 		await prepare(bot, session, directory, environment, entrypoint);
 		if (session.stopping || isBotDeleting(bot.id)) throw new StopRequested();
 
@@ -448,6 +507,7 @@ const launch = async (bot: Bot, session: Session) => {
 			void appendSystemLog(bot.id, `process error: ${safeMessage}`);
 			if (sessions.get(bot.id) === session) {
 				sessions.delete(bot.id);
+				void shredRuntimeEnv(bot.id);
 				if (!isBotDeleting(bot.id)) {
 					void store
 						.updateBotStatus(bot.id, {
@@ -472,6 +532,7 @@ const launch = async (bot: Bot, session: Session) => {
 			);
 			if (sessions.get(bot.id) === session) {
 				sessions.delete(bot.id);
+				void shredRuntimeEnv(bot.id);
 				if (!isBotDeleting(bot.id)) {
 					void store
 						.updateBotStatus(bot.id, finalStatus(session, code, signal))
@@ -484,6 +545,7 @@ const launch = async (bot: Bot, session: Session) => {
 		const safeMessage = redact(rawMessage);
 		session.starting = false;
 		if (sessions.get(bot.id) === session) sessions.delete(bot.id);
+		await shredRuntimeEnv(bot.id).catch(() => {});
 		if (
 			error instanceof StopRequested ||
 			session.stopping ||
@@ -594,6 +656,8 @@ export const stopBot = async (id: string) => {
 		}
 	}
 
+	await shredRuntimeEnv(id).catch(() => {});
+
 	if (!isBotDeleting(id)) {
 		await store.updateBotStatus(id, {
 			status: "stopped",
@@ -689,6 +753,11 @@ export const sweepOrphanedBotDirs = async () => {
 
 export const resumeBots = async () => {
 	const bots = await store.listBots();
+	for (const bot of bots) {
+		if (bot.desiredState !== "running") {
+			await shredRuntimeEnv(bot.id).catch(() => {});
+		}
+	}
 	const wanted = bots.filter((bot) => bot.desiredState === "running");
 	if (wanted.length === 0) return;
 	console.log(`[dockyard] resuming ${wanted.length} bot(s)`);
@@ -710,7 +779,8 @@ export const stopAllBots = async () => {
 		console.log(`[dockyard] stopping bot ${id}`);
 	}
 	await sleep(1500);
-	for (const [, session] of running) {
+	for (const [id, session] of running) {
 		if (session.current) signalChild(session.current, "SIGKILL");
+		await shredRuntimeEnv(id).catch(() => {});
 	}
 };

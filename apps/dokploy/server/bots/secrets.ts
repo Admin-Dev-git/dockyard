@@ -73,8 +73,9 @@ export const isValidEnvKey = (key: string) => ENV_KEY_PATTERN.test(key);
 /** Parses dotenv-formatted text into deduplicated KEY/value pairs. */
 export const parseEnvEntries = (text: string): EnvEntry[] => {
 	const map = new Map<string, string>();
-	for (const rawLine of text.split(/\r?\n/)) {
-		let line = rawLine.trim();
+	const normalized = text.replace(/^\uFEFF/, "");
+	for (const rawLine of normalized.split(/\r?\n/)) {
+		let line = rawLine.replace(/^\uFEFF/, "").trim();
 		if (!line || line.startsWith("#")) continue;
 		if (line.startsWith("export ")) {
 			line = line.slice(7).trim();
@@ -149,6 +150,27 @@ export const maskEnvEntries = (entries: EnvEntry[]): MaskedEnvVar[] =>
 		masked: maskSecretValue(value),
 		length: value.length,
 	}));
+
+/** Merges any non-empty template entries from a repo .env with Vault entries (Vault wins). */
+export const buildMergedDotenv = (
+	existingDotenv: string | null,
+	vaultEnvText: string,
+): string => {
+	const merged = new Map<string, string>();
+	if (existingDotenv) {
+		for (const entry of parseEnvEntries(existingDotenv)) {
+			if (entry.value !== "") {
+				merged.set(entry.key, entry.value);
+			}
+		}
+	}
+	for (const entry of parseEnvEntries(vaultEnvText)) {
+		merged.set(entry.key, entry.value);
+	}
+	return serializeEnvEntries(
+		[...merged.entries()].map(([key, value]) => ({ key, value })),
+	);
+};
 
 const hostSecrets = (() => {
 	const list = new Set<string>();

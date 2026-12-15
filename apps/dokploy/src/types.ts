@@ -31,6 +31,7 @@ export type Bot = {
 	variableCount: number;
 	encrypted: boolean;
 	visibility: "private";
+	syncEnvFile: boolean;
 	restartPolicy: RestartPolicy;
 	restartCount: number;
 	pid: number | null;
@@ -96,6 +97,7 @@ export type CreateBotInput = {
 	startCommand?: string;
 	env?: string;
 	variables?: EnvEntryInput[];
+	syncEnvFile?: boolean;
 	restartPolicy?: RestartPolicy;
 	source: BotSource;
 };
@@ -105,6 +107,7 @@ export type UpdateBotInput = {
 	entrypoint?: string;
 	startCommand?: string;
 	gitBranch?: string;
+	syncEnvFile?: boolean;
 	restartPolicy?: RestartPolicy;
 };
 

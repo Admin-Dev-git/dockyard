@@ -10,20 +10,20 @@ import {
 	Pencil,
 	Plus,
 	RotateCw,
-	Save,
 	ShieldCheck,
 	Trash2,
-	X,
 } from "lucide-react";
 import { api, ApiError } from "../api";
 import type { Bot, EnvEntryInput } from "../types";
-import { cx } from "../format";
 import { Button, ErrorNote, IconButton, Input, Textarea } from "./ui";
 
-export const parseEnvLines = (text: string): { key: string; value: string }[] => {
+export const parseEnvLines = (
+	text: string,
+): { key: string; value: string }[] => {
 	const map = new Map<string, string>();
-	for (const rawLine of text.split(/\r?\n/)) {
-		let line = rawLine.trim();
+	const clean = text.replace(/^\uFEFF/, "");
+	for (const rawLine of clean.split(/\r?\n/)) {
+		let line = rawLine.replace(/^\uFEFF/, "").trim();
 		if (!line || line.startsWith("#")) continue;
 		if (line.startsWith("export ")) line = line.slice(7).trim();
 		const index = line.indexOf("=");
@@ -94,7 +94,6 @@ export const VariablesManager = ({
 	onChanged: (bot: Bot) => void;
 }) => {
 	const [rows, setRows] = useState<DraftRow[]>(() => toDrafts(bot));
-	const [dirty, setDirty] = useState(false);
 	const [revealed, setRevealed] = useState<Record<string, string>>({});
 	const [loadingKey, setLoadingKey] = useState<string | null>(null);
 	const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -103,22 +102,61 @@ export const VariablesManager = ({
 	const [showNewValue, setShowNewValue] = useState(false);
 	const [showRawImport, setShowRawImport] = useState(false);
 	const [rawText, setRawText] = useState("");
-	const [saving, setSaving] = useState<"save" | "restart" | null>(null);
+	const [saving, setSaving] = useState(false);
+	const [restarting, setRestarting] = useState(false);
+	const [needsRestart, setNeedsRestart] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const [savedNotice, setSavedNotice] = useState(false);
+	const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
 	useEffect(() => {
-		if (!dirty) {
-			setRows(toDrafts(bot));
+		if (!saving) {
+			setRows((current) => {
+				const editingRows = new Map(
+					current.filter((r) => r.editing).map((r) => [r.key, r]),
+				);
+				return toDrafts(bot).map((d) => editingRows.get(d.key) ?? d);
+			});
 		}
-	}, [bot, dirty]);
+	}, [bot, saving]);
 
 	useEffect(() => {
 		setRows(toDrafts(bot));
-		setDirty(false);
 		setRevealed({});
 		setError(null);
+		setNeedsRestart(false);
+		setSavedNotice(null);
 	}, [bot.id]);
+
+	const persistRows = async (nextRows: DraftRow[], message: string) => {
+		setSaving(true);
+		setError(null);
+		try {
+			const payload: EnvEntryInput[] = nextRows.map((row) =>
+				row.keepExisting
+					? { key: row.key, keepExisting: true }
+					: { key: row.key, value: row.value },
+			);
+			const updated = await api.updateVariables(bot.id, payload, false);
+			setRevealed({});
+			setRows(toDrafts(updated));
+			onChanged(updated);
+			if (updated.status === "running" || updated.status === "starting") {
+				setNeedsRestart(true);
+			}
+			setSavedNotice(message);
+			window.setTimeout(() => setSavedNotice(null), 2600);
+			return true;
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError
+					? cause.message
+					: "Could not save environment variables",
+			);
+			return false;
+		} finally {
+			setSaving(false);
+		}
+	};
 
 	const toggleReveal = async (key: string) => {
 		if (key in revealed) {
@@ -165,59 +203,65 @@ export const VariablesManager = ({
 		}
 	};
 
-	const addVariable = () => {
+	const addVariable = async () => {
 		const trimmedKey = newKey.trim();
-		if (!trimmedKey) return;
+		if (!trimmedKey || saving) return;
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedKey)) {
 			setError(
 				`Invalid variable name "${trimmedKey}". Use letters, numbers, and underscores only.`,
 			);
 			return;
 		}
-		setError(null);
-		setRows((current) => {
-			const without = current.filter((item) => item.key !== trimmedKey);
-			return [
-				...without,
-				{
-					id: `new:${trimmedKey}:${Date.now()}`,
-					key: trimmedKey,
-					value: newValue,
-					masked: "•".repeat(Math.min(Math.max(newValue.length, 6), 14)),
-					keepExisting: false,
-					editing: false,
-				},
-			];
-		});
-		setNewKey("");
-		setNewValue("");
-		setDirty(true);
+		const nextRows = [
+			...rows.filter((item) => item.key !== trimmedKey),
+			{
+				id: `new:${trimmedKey}:${Date.now()}`,
+				key: trimmedKey,
+				value: newValue,
+				masked: "•".repeat(Math.min(Math.max(newValue.length, 6), 14)),
+				keepExisting: false,
+				editing: false,
+			},
+		];
+		setRows(nextRows);
+		const ok = await persistRows(
+			nextRows,
+			`Saved ${trimmedKey} to Encrypted Vault.`,
+		);
+		if (ok) {
+			setNewKey("");
+			setNewValue("");
+		}
 	};
 
-	const importRaw = () => {
+	const importRaw = async () => {
+		if (saving) return;
 		const parsed = parseEnvLines(rawText);
 		if (parsed.length === 0) {
 			setError("No valid KEY=value lines found to import.");
 			return;
 		}
-		setError(null);
-		setRows((current) => {
-			const map = new Map(current.map((item) => [item.key, item]));
-			for (const entry of parsed) {
-				map.set(entry.key, {
-					id: `import:${entry.key}:${Date.now()}`,
-					key: entry.key,
-					value: entry.value,
-					masked: "•".repeat(Math.min(Math.max(entry.value.length, 6), 14)),
-					keepExisting: false,
-					editing: false,
-				});
-			}
-			return [...map.values()];
-		});
-		setRawText("");
-		setShowRawImport(false);
-		setDirty(true);
+		const map = new Map(rows.map((item) => [item.key, item]));
+		for (const entry of parsed) {
+			map.set(entry.key, {
+				id: `import:${entry.key}:${Date.now()}`,
+				key: entry.key,
+				value: entry.value,
+				masked: "•".repeat(Math.min(Math.max(entry.value.length, 6), 14)),
+				keepExisting: false,
+				editing: false,
+			});
+		}
+		const nextRows = [...map.values()];
+		setRows(nextRows);
+		const ok = await persistRows(
+			nextRows,
+			`Encrypted and saved ${parsed.length} variable${parsed.length === 1 ? "" : "s"}.`,
+		);
+		if (ok) {
+			setRawText("");
+			setShowRawImport(false);
+		}
 	};
 
 	const startEditRow = async (row: DraftRow) => {
@@ -250,39 +294,41 @@ export const VariablesManager = ({
 					: item,
 			),
 		);
-		setDirty(true);
 	};
 
-	const removeRow = (id: string) => {
-		setRows((current) => current.filter((item) => item.id !== id));
-		setDirty(true);
+	const commitEditRow = async (row: DraftRow) => {
+		const nextRows = rows.map((item) =>
+			item.id === row.id ? { ...item, editing: false } : item,
+		);
+		setRows(nextRows);
+		await persistRows(nextRows, `Updated ${row.key} in Encrypted Vault.`);
 	};
 
-	const save = async (restart: boolean) => {
+	const removeRow = async (row: DraftRow) => {
 		if (saving) return;
-		setSaving(restart ? "restart" : "save");
+		const nextRows = rows.filter((item) => item.id !== row.id);
+		setRows(nextRows);
+		await persistRows(nextRows, `Removed ${row.key} from Encrypted Vault.`);
+	};
+
+	const restartService = async () => {
+		if (restarting) return;
+		setRestarting(true);
 		setError(null);
 		try {
-			const payload: EnvEntryInput[] = rows.map((row) =>
-				row.keepExisting
-					? { key: row.key, keepExisting: true }
-					: { key: row.key, value: row.value },
-			);
-			const updated = await api.updateVariables(bot.id, payload, restart);
-			setDirty(false);
-			setRevealed({});
-			setRows(toDrafts(updated));
+			const updated = await api.restartBot(bot.id);
 			onChanged(updated);
-			setSavedNotice(true);
-			window.setTimeout(() => setSavedNotice(false), 2400);
+			setNeedsRestart(false);
+			setSavedNotice("Service restarted with updated variables.");
+			window.setTimeout(() => setSavedNotice(null), 2600);
 		} catch (cause) {
 			setError(
 				cause instanceof ApiError
 					? cause.message
-					: "Could not save environment variables",
+					: "Could not restart the service",
 			);
 		} finally {
-			setSaving(null);
+			setRestarting(false);
 		}
 	};
 
@@ -294,12 +340,31 @@ export const VariablesManager = ({
 					Encrypted Secret Vault (AES-256-GCM)
 				</div>
 				<p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
-					Variables are encrypted at rest, injected into memory on start, never
-					written to a <code className="font-mono text-zinc-300">.env</code>{" "}
-					file on disk, and automatically redacted from all logs and terminal
-					output.
+					Changes save straight to the encrypted vault.{" "}
+					{bot.syncEnvFile
+						? "Variables inject into process memory and an ephemeral 0600 .env while running (zero-shredded on stop/delete)."
+						: "Variables inject purely into process memory with zero .env files on disk."}{" "}
+					Secrets are always redacted from logs.
 				</p>
 			</div>
+
+			{needsRestart &&
+			(bot.status === "running" || bot.status === "starting") ? (
+				<div className="flex animate-slide-down items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-400/[0.08] px-3 py-2.5">
+					<span className="text-[11.5px] font-medium text-amber-200">
+						Restart service to apply updated variables
+					</span>
+					<Button
+						size="sm"
+						variant="gradient"
+						busy={restarting}
+						onClick={() => void restartService()}
+					>
+						{!restarting ? <RotateCw className="size-3.5" /> : null}
+						Restart Now
+					</Button>
+				</div>
+			) : null}
 
 			<div className="flex flex-wrap items-center justify-between gap-2">
 				<span className="text-[11px] font-medium text-zinc-400">
@@ -308,7 +373,7 @@ export const VariablesManager = ({
 				<button
 					type="button"
 					onClick={() => setShowRawImport((current) => !current)}
-					className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:border-white/[0.18] hover:bg-white/[0.07] hover:text-white"
+					className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-white/[0.03] px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:border-white/[0.18] hover:text-white"
 				>
 					<FileText className="size-3" />
 					{showRawImport ? "Close Raw Editor" : "Raw .env Import"}
@@ -319,8 +384,7 @@ export const VariablesManager = ({
 				<div className="animate-slide-down rounded-xl border border-white/[0.09] bg-[#0a0b10] p-3">
 					<p className="mb-2 text-[11px] text-zinc-400">
 						Paste <code className="font-mono text-zinc-200">KEY=value</code>{" "}
-						lines below. Imported values are encrypted immediately and never
-						stored on disk.
+						lines below. Values are encrypted and saved immediately.
 					</p>
 					<Textarea
 						rows={4}
@@ -333,6 +397,7 @@ export const VariablesManager = ({
 						<Button
 							size="sm"
 							variant="ghost"
+							disabled={saving}
 							onClick={() => {
 								setRawText("");
 								setShowRawImport(false);
@@ -340,8 +405,13 @@ export const VariablesManager = ({
 						>
 							Cancel
 						</Button>
-						<Button size="sm" onClick={importRaw} disabled={!rawText.trim()}>
-							Import into Vault
+						<Button
+							size="sm"
+							busy={saving}
+							onClick={() => void importRaw()}
+							disabled={!rawText.trim() || saving}
+						>
+							Save to Vault
 						</Button>
 					</div>
 				</div>
@@ -350,17 +420,17 @@ export const VariablesManager = ({
 			{/* Add single variable */}
 			<div className="rounded-xl border border-white/[0.08] bg-[#0a0b10] p-3">
 				<p className="mb-2 text-[10.5px] font-medium uppercase tracking-[0.1em] text-zinc-500">
-					New Variable
+					Add / Update Variable
 				</p>
 				<div className="flex flex-col gap-2 sm:flex-row sm:items-center">
 					<Input
-						placeholder="VARIABLE_NAME"
+						placeholder="BOT_TOKEN"
 						value={newKey}
 						onChange={(event) => setNewKey(event.target.value)}
 						onKeyDown={(event) => {
 							if (event.key === "Enter") {
 								event.preventDefault();
-								addVariable();
+								void addVariable();
 							}
 						}}
 						spellCheck={false}
@@ -376,7 +446,7 @@ export const VariablesManager = ({
 							onKeyDown={(event) => {
 								if (event.key === "Enter") {
 									event.preventDefault();
-									addVariable();
+									void addVariable();
 								}
 							}}
 							spellCheck={false}
@@ -399,11 +469,12 @@ export const VariablesManager = ({
 					<Button
 						size="sm"
 						variant="secondary"
-						onClick={addVariable}
-						disabled={!newKey.trim()}
+						busy={saving}
+						onClick={() => void addVariable()}
+						disabled={!newKey.trim() || saving}
 						className="h-8"
 					>
-						<Plus className="size-3.5" /> Add
+						{!saving ? <Plus className="size-3.5" /> : null} Save
 					</Button>
 				</div>
 			</div>
@@ -413,7 +484,7 @@ export const VariablesManager = ({
 			{savedNotice ? (
 				<div className="flex animate-slide-down items-center gap-2 rounded-lg border border-emerald-400/25 bg-emerald-400/[0.08] px-3 py-2 text-[11.5px] text-emerald-200">
 					<Check className="size-3.5 text-emerald-300" />
-					Encrypted variables saved to vault.
+					{savedNotice}
 				</div>
 			) : null}
 
@@ -424,7 +495,8 @@ export const VariablesManager = ({
 						No environment variables
 					</p>
 					<p className="max-w-[260px] text-[11px] leading-relaxed text-zinc-600">
-						Add private secrets above. They remain masked and encrypted at rest.
+						Add private secrets above. They save immediately and remain masked
+						and encrypted at rest.
 					</p>
 				</div>
 			) : (
@@ -443,11 +515,6 @@ export const VariablesManager = ({
 										<span className="truncate font-mono text-[11.5px] font-medium text-zinc-200">
 											{row.key}
 										</span>
-										{!row.keepExisting ? (
-											<span className="rounded border border-amber-400/25 bg-amber-400/10 px-1.5 py-px text-[9.5px] text-amber-300">
-												unsaved
-											</span>
-										) : null}
 									</div>
 									<div className="flex shrink-0 items-center gap-0.5">
 										{row.keepExisting ? (
@@ -479,7 +546,7 @@ export const VariablesManager = ({
 										{!row.editing ? (
 											<IconButton
 												label="Edit value"
-												disabled={isLoading}
+												disabled={isLoading || saving}
 												onClick={() => void startEditRow(row)}
 											>
 												<Pencil className="size-3.5" />
@@ -488,7 +555,8 @@ export const VariablesManager = ({
 										<IconButton
 											label={`Delete ${row.key}`}
 											danger
-											onClick={() => removeRow(row.id)}
+											disabled={saving}
+											onClick={() => void removeRow(row)}
 										>
 											<Trash2 className="size-3.5" />
 										</IconButton>
@@ -509,21 +577,20 @@ export const VariablesManager = ({
 													),
 												);
 											}}
+											onKeyDown={(event) => {
+												if (event.key === "Enter") {
+													event.preventDefault();
+													void commitEditRow(row);
+												}
+											}}
 											spellCheck={false}
 											autoComplete="new-password"
 											className="h-7 font-mono text-[11px]"
 										/>
 										<IconButton
-											label="Done editing"
-											onClick={() =>
-												setRows((current) =>
-													current.map((item) =>
-														item.id === row.id
-															? { ...item, editing: false }
-															: item,
-													),
-												)
-											}
+											label="Save edit"
+											disabled={saving}
+											onClick={() => void commitEditRow(row)}
 										>
 											<Check className="size-3.5 text-emerald-300" />
 										</IconButton>
@@ -542,46 +609,6 @@ export const VariablesManager = ({
 					})}
 				</div>
 			)}
-
-			{dirty ? (
-				<div className="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-400/30 bg-[#12131c]/95 p-3 shadow-xl backdrop-blur-md">
-					<span className="text-[11px] font-medium text-violet-200">
-						Unsaved vault changes
-					</span>
-					<div className="flex items-center gap-1.5">
-						<Button
-							size="sm"
-							variant="ghost"
-							disabled={Boolean(saving)}
-							onClick={() => {
-								setRows(toDrafts(bot));
-								setDirty(false);
-								setError(null);
-							}}
-						>
-							<X className="size-3.5" /> Discard
-						</Button>
-						<Button
-							size="sm"
-							variant="secondary"
-							busy={saving === "save"}
-							disabled={Boolean(saving)}
-							onClick={() => void save(false)}
-						>
-							<Save className="size-3.5" /> Save
-						</Button>
-						<Button
-							size="sm"
-							variant="gradient"
-							busy={saving === "restart"}
-							disabled={Boolean(saving)}
-							onClick={() => void save(true)}
-						>
-							<RotateCw className="size-3.5" /> Save & Restart
-						</Button>
-					</div>
-				</div>
-			) : null}
 		</div>
 	);
 };

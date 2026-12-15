@@ -286,6 +286,7 @@ export const RunnerPage = ({
 							<thead>
 								<tr className="border-b border-white/[0.07] bg-[#090a0f] text-[10.5px] font-medium uppercase tracking-[0.1em] text-zinc-500">
 									<th className="px-4 py-3">Service</th>
+									<th className="px-4 py-3">Server</th>
 									<th className="px-4 py-3">Status</th>
 									<th className="px-4 py-3">PID</th>
 									<th className="px-4 py-3">Memory</th>
@@ -326,6 +327,11 @@ export const RunnerPage = ({
 														</p>
 													</div>
 												</button>
+											</td>
+											<td className="px-4 py-3">
+												<span className="rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10.5px] text-zinc-300">
+													{bot.serverName ?? "Local"}
+												</span>
 											</td>
 											<td className="px-4 py-3">
 												<div className="flex flex-col items-start gap-1">

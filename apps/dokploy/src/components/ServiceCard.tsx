@@ -13,6 +13,7 @@ import {
 	Lock,
 	Play,
 	RotateCw,
+	Server,
 	ShieldCheck,
 	Square,
 	Upload,
@@ -190,13 +191,24 @@ export const ServiceCard = ({
 						</span>
 					</p>
 				</div>
-				<span
-					title="Private service · AES-256-GCM encrypted secrets"
-					className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.06] bg-white/[0.025] px-1.5 py-0.5 text-[10px] font-medium text-zinc-400"
-				>
-					<Lock className="size-2.5 text-violet-300" />
-					Private
-				</span>
+				<div className="flex shrink-0 flex-col items-end gap-1">
+					<span
+						title="Private service · AES-256-GCM encrypted secrets"
+						className="inline-flex shrink-0 items-center gap-1 rounded-md border border-white/[0.06] bg-white/[0.025] px-1.5 py-0.5 text-[10px] font-medium text-zinc-400"
+					>
+						<Lock className="size-2.5 text-violet-300" />
+						Private
+					</span>
+					{bot.serverName ? (
+						<span
+							title={`Running on worker node: ${bot.serverName}`}
+							className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-400/20 bg-sky-400/[0.08] px-1.5 py-0.5 text-[9.5px] font-medium text-sky-200"
+						>
+							<Server className="size-2.5" />
+							{bot.serverName}
+						</span>
+					) : null}
+				</div>
 			</div>
 
 			<div className="mt-4 flex flex-col gap-1.5 text-[11px] text-zinc-500">

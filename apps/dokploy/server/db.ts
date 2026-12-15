@@ -26,6 +26,29 @@ export async function waitForDatabase(attempts = 30): Promise<void> {
 
 export async function ensureSchema(): Promise<void> {
 	await sql`
+		create table if not exists servers (
+			id text primary key,
+			name text not null,
+			mode text not null default 'direct',
+			url text not null default '',
+			token text not null,
+			token_hash text,
+			status text not null default 'unknown',
+			os_info text,
+			runtimes_json text,
+			last_error text,
+			last_seen_at timestamptz,
+			created_at timestamptz not null default now(),
+			updated_at timestamptz not null default now()
+		)
+	`;
+	await sql`alter table servers add column if not exists mode text not null default 'direct'`;
+	await sql`alter table servers add column if not exists token_hash text`;
+	await sql`
+		create unique index if not exists servers_name_key
+		on servers (lower(name))
+	`;
+	await sql`
 		create table if not exists bots (
 			id text primary key,
 			name text not null,
@@ -41,6 +64,7 @@ export async function ensureSchema(): Promise<void> {
 			sync_env_file boolean not null default true,
 			restart_policy text not null default 'on-failure',
 			restart_count integer not null default 0,
+			server_id text references servers(id),
 			status text not null default 'stopped',
 			desired_state text not null default 'stopped',
 			exit_code integer,
@@ -56,6 +80,7 @@ export async function ensureSchema(): Promise<void> {
 	await sql`alter table bots add column if not exists sync_env_file boolean not null default true`;
 	await sql`alter table bots add column if not exists restart_policy text not null default 'on-failure'`;
 	await sql`alter table bots add column if not exists restart_count integer not null default 0`;
+	await sql`alter table bots add column if not exists server_id text references servers(id)`;
 	await sql`
 		create unique index if not exists bots_name_key
 		on bots (lower(name))

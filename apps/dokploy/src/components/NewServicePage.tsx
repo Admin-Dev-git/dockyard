@@ -29,6 +29,7 @@ import type {
 	RestartPolicy,
 	Runtime,
 	RuntimeInfo,
+	ServerNode,
 } from "../types";
 import { cx, formatBytes } from "../format";
 import { SshKeyPanel } from "./SshKeyPanel";
@@ -191,14 +192,17 @@ const isEnvFilename = (filename: string) => {
 
 export const NewServicePage = ({
 	runtimes,
+	servers,
 	onCreated,
 	onBack,
 }: {
 	runtimes: Record<Runtime, RuntimeInfo>;
+	servers: ServerNode[];
 	onCreated: (bot: Bot) => void;
 	onBack: () => void;
 }) => {
 	const [name, setName] = useState("");
+	const [serverId, setServerId] = useState<string>("");
 	const [runtime, setRuntime] = useState<Runtime>("python");
 	const [sourceType, setSourceType] = useState<"git" | "files">("git");
 	const [files, setFiles] = useState<File[]>([]);
@@ -301,6 +305,7 @@ export const NewServicePage = ({
 								: undefined,
 						sshKey: usingSsh ? sshPrivateKey : undefined,
 						token: usingToken ? gitToken.trim() : undefined,
+						serverId: serverId || undefined,
 					},
 					controller.signal,
 				)
@@ -340,6 +345,7 @@ export const NewServicePage = ({
 		gitToken,
 		sshPrivateKey,
 		sshNeedsSetupConfirm,
+		serverId,
 		inspectRevision,
 	]);
 
@@ -727,6 +733,7 @@ export const NewServicePage = ({
 				startCommand: startCommand.trim() || undefined,
 				syncEnvFile,
 				restartPolicy,
+				serverId: serverId || undefined,
 				variables: pendingVariables,
 				source,
 			});
@@ -1182,6 +1189,27 @@ export const NewServicePage = ({
 							2. Service Identity & Runtime
 						</h2>
 						<div className="flex flex-col gap-4">
+							{servers.length > 0 ? (
+								<Field
+									label="Target Server"
+									hint="Deploy locally or onto any connected Worker Agent server"
+								>
+									<select
+										value={serverId}
+										onChange={(event) => setServerId(event.target.value)}
+										className="h-9 w-full rounded-lg border border-white/[0.09] bg-[#090a0f] px-3 text-sm text-zinc-100 focus:border-violet-400/60 focus:outline-none"
+									>
+										<option value="">Primary Server (Local)</option>
+										{servers.map((srv) => (
+											<option key={srv.id} value={srv.id}>
+												{srv.name} ({srv.status}) —{" "}
+												{srv.mode === "outbound" ? "Reverse Link" : srv.url}
+											</option>
+										))}
+									</select>
+								</Field>
+							) : null}
+
 							<Field
 								label="Service Name"
 								hint="Unique name for this private service"
@@ -1203,7 +1231,11 @@ export const NewServicePage = ({
 								</span>
 								<div className="grid gap-2.5 sm:grid-cols-3">
 									{RUNTIME_OPTIONS.map((option) => {
-										const info = runtimes[option.value];
+										const activeRuntimes =
+											(serverId
+												? servers.find((s) => s.id === serverId)?.runtimes
+												: null) ?? runtimes;
+										const info = activeRuntimes[option.value];
 										const active = runtime === option.value;
 										return (
 											<button
@@ -1517,6 +1549,14 @@ export const NewServicePage = ({
 						</div>
 
 						<dl className="mt-5 divide-y divide-white/[0.05] rounded-xl border border-white/[0.06] bg-[#090a0f] text-[11.5px]">
+							<div className="flex items-center justify-between px-3 py-2.5">
+								<dt className="text-zinc-500">Server</dt>
+								<dd className="text-zinc-200">
+									{serverId
+										? (servers.find((s) => s.id === serverId)?.name ?? "Worker")
+										: "Local"}
+								</dd>
+							</div>
 							<div className="flex items-center justify-between px-3 py-2.5">
 								<dt className="text-zinc-500">Visibility</dt>
 								<dd className="flex items-center gap-1 font-medium text-violet-200">

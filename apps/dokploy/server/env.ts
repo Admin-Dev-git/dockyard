@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config } from "dotenv";
@@ -8,35 +10,117 @@ const appDir = path.resolve(here, "..");
 config({ path: path.join(appDir, ".env") });
 config({ path: path.resolve(appDir, "../../.env") });
 
+type AgentConfigFile = {
+	panelUrl?: string;
+	token?: string;
+	port?: number;
+	botsDir?: string;
+};
+
+const readArg = (flag: string): string => {
+	const idx = process.argv.indexOf(flag);
+	if (idx !== -1 && idx + 1 < process.argv.length) {
+		return String(process.argv[idx + 1] ?? "").trim();
+	}
+	const eq = process.argv.find((a) => a.startsWith(`${flag}=`));
+	return eq ? eq.slice(flag.length + 1).trim() : "";
+};
+
+const loadAgentFile = (): AgentConfigFile => {
+	const candidates = [
+		path.join(process.cwd(), "dockyard-agent.json"),
+		path.join(appDir, "dockyard-agent.json"),
+		path.resolve(appDir, "../../dockyard-agent.json"),
+		"/app/dockyard-agent.json",
+	];
+	for (const candidate of candidates) {
+		try {
+			if (existsSync(candidate)) {
+				return JSON.parse(readFileSync(candidate, "utf8")) as AgentConfigFile;
+			}
+		} catch {
+			// ignore malformed config file
+		}
+	}
+	return {};
+};
+
+const agentFile = loadAgentFile();
 const production = process.env.NODE_ENV === "production";
+
+const postgresUrl =
+	process.env.POSTGRES_URL?.trim() ||
+	process.env.DATABASE_URL?.trim() ||
+	"";
+
+const panelUrl = (
+	readArg("--panel") ||
+	process.env.PANEL_URL?.trim() ||
+	process.env.DOCKYARD_PANEL_URL?.trim() ||
+	agentFile.panelUrl?.trim() ||
+	""
+).replace(/\/+$/, "");
+
+const agentToken =
+	readArg("--token") ||
+	process.env.AGENT_TOKEN?.trim() ||
+	process.env.DOCKYARD_AGENT_TOKEN?.trim() ||
+	agentFile.token?.trim() ||
+	"";
+
+const explicitRole = process.env.DOCKYARD_ROLE?.trim().toLowerCase();
+const isAgentScript = process.argv[1]?.endsWith("agent.mjs");
+const role =
+	explicitRole === "agent" ||
+	isAgentScript ||
+	(!postgresUrl && Boolean(panelUrl || agentToken))
+		? ("agent" as const)
+		: ("panel" as const);
 
 const password = process.env.DASHBOARD_PASSWORD ?? "";
 
-if (!password && production) {
+if (role === "panel" && !password && production) {
 	console.error(
 		"[dockyard] DASHBOARD_PASSWORD is not set. Set it in the environment or .env file.",
 	);
 	process.exit(1);
 }
 
+if (role === "agent" && !agentToken) {
+	console.error(
+		"[dockyard-agent] AGENT_TOKEN is not set. Provide AGENT_TOKEN, --token, or dockyard-agent.json.",
+	);
+	process.exit(1);
+}
+
+const portInput =
+	readArg("--port") ||
+	process.env.PORT ||
+	(agentFile.port ? String(agentFile.port) : "");
+
 export const env = {
 	appDir,
 	production,
-	port: Number.parseInt(process.env.PORT ?? "3000", 10),
+	role,
+	port: Number.parseInt(
+		portInput || (role === "agent" ? "4001" : "3000"),
+		10,
+	),
 	host: process.env.HOST ?? "0.0.0.0",
 	appName: process.env.APP_NAME?.trim() || "Dockyard",
 	appDescription:
 		process.env.APP_DESCRIPTION?.trim() || "Self-hosted bot runner",
 	username: (process.env.DASHBOARD_USERNAME?.trim() || "admin").toLowerCase(),
 	password: password || "admin",
-	postgresUrl:
-		process.env.POSTGRES_URL?.trim() ||
-		process.env.DATABASE_URL?.trim() ||
-		"",
+	agentToken,
+	panelUrl,
+	postgresUrl,
 	secret: process.env.BETTER_AUTH_SECRET?.trim() || "",
 	encryptionKey: process.env.DOCKYARD_ENCRYPTION_KEY?.trim() || "",
 	botsDir: path.resolve(
-		process.env.BOTS_DIR?.trim() ||
+		readArg("--bots-dir") ||
+			process.env.BOTS_DIR?.trim() ||
+			agentFile.botsDir?.trim() ||
 			(production ? "/var/lib/dockyard/bots" : path.join(appDir, ".bots")),
 	),
 	clientDir: path.resolve(
@@ -47,7 +131,10 @@ export const env = {
 	nodeBin: process.env.NODE_BIN?.trim() || process.execPath,
 };
 
-if (!env.postgresUrl) {
+export const hashToken = (token: string) =>
+	createHash("sha256").update(token).digest("hex");
+
+if (role === "panel" && !env.postgresUrl) {
 	console.error(
 		"[dockyard] POSTGRES_URL (or DATABASE_URL) is not set. Point it at a Postgres database.",
 	);

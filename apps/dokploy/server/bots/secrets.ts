@@ -21,8 +21,9 @@ export type MaskedEnvVar = { key: string; masked: string; length: number };
 const masterMaterial =
 	env.encryptionKey ||
 	env.secret ||
+	env.agentToken ||
 	createHash("sha256")
-		.update(`dockyard-vault-master:${env.postgresUrl}`)
+		.update(`dockyard-vault-master:${env.postgresUrl || env.botsDir}`)
 		.digest("hex");
 
 const VAULT_KEY = Buffer.from(
@@ -179,17 +180,20 @@ const hostSecrets = (() => {
 		env.postgresUrl,
 		env.secret,
 		env.encryptionKey,
+		env.agentToken,
 	]) {
 		if (candidate && candidate.length >= 4) list.add(candidate);
 	}
-	try {
-		const parsed = new URL(env.postgresUrl);
-		if (parsed.password && parsed.password.length >= 3) {
-			list.add(parsed.password);
-			list.add(decodeURIComponent(parsed.password));
+	if (env.postgresUrl) {
+		try {
+			const parsed = new URL(env.postgresUrl);
+			if (parsed.password && parsed.password.length >= 3) {
+				list.add(parsed.password);
+				list.add(decodeURIComponent(parsed.password));
+			}
+		} catch {
+			// ignore unparseable postgres URL
 		}
-	} catch {
-		// ignore unparseable postgres URL
 	}
 	return [...list];
 })();

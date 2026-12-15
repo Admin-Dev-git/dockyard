@@ -3,7 +3,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { chmod, copyFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../env";
+import * as serverStore from "../servers/store";
 import { killExecsForBot } from "./exec";
+import {
+	getRemoteTelemetry,
+	remoteRemoveBot,
+	remoteRestartBot,
+	remoteStartBot,
+	remoteStopBot,
+} from "./remote";
 import {
 	appendLog,
 	appendSystemLog,
@@ -78,20 +86,51 @@ const readProcessMemoryBytes = (pid: number | undefined): number | null => {
 	}
 };
 
-export const enrichBotWithTelemetry = (bot: Bot): Bot => {
+export const enrichBotWithTelemetry = (
+	bot: Bot,
+	serverNames?: Map<string, string>,
+): Bot => {
+	const serverName = bot.serverId
+		? (serverNames?.get(bot.serverId) ?? bot.serverName ?? "Worker")
+		: null;
+	if (bot.serverId) {
+		const remote = getRemoteTelemetry(bot.id);
+		return {
+			...bot,
+			serverName,
+			pid: remote?.pid ?? null,
+			memoryBytes: remote?.memoryBytes ?? null,
+			autoRestartAt: remote?.autoRestartAt ?? null,
+		};
+	}
 	const session = sessions.get(bot.id);
 	const pending = pendingRestarts.get(bot.id);
 	const pid = session?.child?.pid ?? null;
 	return {
 		...bot,
+		serverName: null,
 		pid,
 		memoryBytes: pid ? readProcessMemoryBytes(pid) : null,
 		autoRestartAt: pending?.at ?? null,
 	};
 };
 
-export const enrichBotsWithTelemetry = (bots: Bot[]): Bot[] =>
-	bots.map(enrichBotWithTelemetry);
+export const enrichBotsWithTelemetry = async (bots: Bot[]): Promise<Bot[]> => {
+	const hasRemote = bots.some((b) => Boolean(b.serverId));
+	let serverNames: Map<string, string> | undefined;
+	if (hasRemote) {
+		const servers = await serverStore.listServers();
+		serverNames = new Map(servers.map((s) => [s.id, s.name]));
+	}
+	return bots.map((bot) => enrichBotWithTelemetry(bot, serverNames));
+};
+
+export const enrichSingleBotWithTelemetry = async (bot: Bot): Promise<Bot> => {
+	if (!bot.serverId) return enrichBotWithTelemetry(bot);
+	const server = await serverStore.getServer(bot.serverId);
+	const map = server ? new Map([[server.id, server.name]]) : undefined;
+	return enrichBotWithTelemetry(bot, map);
+};
 
 const signalChild = (child: ChildProcess, signal: NodeJS.Signals) => {
 	if (!child.pid) return;
@@ -574,6 +613,10 @@ const launch = async (bot: Bot, session: Session) => {
 };
 
 export const startBot = async (bot: Bot, consecutiveFailures = 0) => {
+	if (bot.serverId) {
+		await remoteStartBot(bot);
+		return;
+	}
 	if (isBotDeleting(bot.id)) return;
 	clearPendingRestart(bot.id);
 	const existing = sessions.get(bot.id);
@@ -629,6 +672,13 @@ const terminate = async (child: ChildProcess) => {
 };
 
 export const stopBot = async (id: string) => {
+	if (!isBotDeleting(id)) {
+		const existing = await store.getBot(id);
+		if (existing?.serverId) {
+			await remoteStopBot(existing);
+			return;
+		}
+	}
 	clearPendingRestart(id);
 	const session = sessions.get(id);
 	killExecsForBot(id);
@@ -671,6 +721,10 @@ export const stopBot = async (id: string) => {
 };
 
 export const restartBot = async (bot: Bot) => {
+	if (bot.serverId) {
+		await remoteRestartBot(bot);
+		return;
+	}
 	await stopBot(bot.id);
 	const fresh = await store.getBot(bot.id);
 	if (fresh) await startBot(fresh);
@@ -717,6 +771,11 @@ export const restartAllRunningBots = async () => {
 };
 
 export const removeBot = async (id: string) => {
+	const existing = await store.getBot(id);
+	if (existing?.serverId) {
+		await remoteRemoveBot(existing);
+		return;
+	}
 	markDeleting(id);
 	clearPendingRestart(id);
 	try {
@@ -754,13 +813,15 @@ export const sweepOrphanedBotDirs = async () => {
 export const resumeBots = async () => {
 	const bots = await store.listBots();
 	for (const bot of bots) {
-		if (bot.desiredState !== "running") {
+		if (!bot.serverId && bot.desiredState !== "running") {
 			await shredRuntimeEnv(bot.id).catch(() => {});
 		}
 	}
-	const wanted = bots.filter((bot) => bot.desiredState === "running");
+	const wanted = bots.filter(
+		(bot) => !bot.serverId && bot.desiredState === "running",
+	);
 	if (wanted.length === 0) return;
-	console.log(`[dockyard] resuming ${wanted.length} bot(s)`);
+	console.log(`[dockyard] resuming ${wanted.length} local bot(s)`);
 	for (const bot of wanted) {
 		await startBot(bot);
 	}

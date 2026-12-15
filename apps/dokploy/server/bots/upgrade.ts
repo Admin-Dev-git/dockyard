@@ -3,6 +3,7 @@ import { chmod, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { HttpError } from "../http";
 import { appendSystemLog, getRedactor, isBotDeleting, rotateLog } from "./log";
+import { remoteUpgradeBot } from "./remote";
 import { startBot, stopBot } from "./runner";
 import {
 	assertGitUrl,
@@ -24,6 +25,9 @@ export type BulkUpgradeResult = {
 export const upgradeBot = async (bot: Bot): Promise<Bot> => {
 	if (bot.sourceType !== "git" || !bot.gitUrl) {
 		throw new HttpError(400, "Only Git services can be upgraded");
+	}
+	if (bot.serverId) {
+		return remoteUpgradeBot(bot);
 	}
 	const url = assertGitUrl(bot.gitUrl);
 	const { sshKey, token } = await store.getGitCredentials(bot.id);

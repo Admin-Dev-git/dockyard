@@ -25,7 +25,9 @@ export const listBots = async (): Promise<Bot[]> => {
 };
 
 export const listBotIds = async (): Promise<string[]> => {
-	const rows = await sql<{ id: string }[]>`select id from bots`;
+	const rows = await sql<{ id: string }[]>`
+		select id from bots where server_id is null
+	`;
 	return rows.map((row) => row.id);
 };
 
@@ -48,20 +50,24 @@ export const insertBot = async (input: {
 	env: string;
 	syncEnvFile?: boolean;
 	restartPolicy?: RestartPolicy;
+	serverId?: string | null;
 }): Promise<Bot> => {
 	const encryptedEnv = encryptSecret(input.env);
 	const encryptedKey = input.gitSshKey ? encryptSecret(input.gitSshKey) : null;
 	const encryptedToken = input.gitToken ? encryptSecret(input.gitToken) : null;
 	const policy = input.restartPolicy ?? "on-failure";
 	const syncEnv = input.syncEnvFile ?? true;
+	const serverId = input.serverId ?? null;
 	const [row] = await sql<BotRow[]>`
 		insert into bots (
 			id, name, runtime, source_type, entrypoint, start_command,
-			git_url, git_branch, git_ssh_key, git_token, env, sync_env_file, restart_policy
+			git_url, git_branch, git_ssh_key, git_token, env, sync_env_file,
+			restart_policy, server_id
 		)
 		values (${input.id}, ${input.name}, ${input.runtime}, ${input.sourceType},
 			${input.entrypoint}, ${input.startCommand}, ${input.gitUrl},
-			${input.gitBranch}, ${encryptedKey}, ${encryptedToken}, ${encryptedEnv}, ${syncEnv}, ${policy})
+			${input.gitBranch}, ${encryptedKey}, ${encryptedToken}, ${encryptedEnv},
+			${syncEnv}, ${policy}, ${serverId})
 		returning *
 	`;
 	return toBot(row as BotRow);

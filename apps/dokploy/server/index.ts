@@ -18,12 +18,21 @@ const SECURITY_HEADERS: Record<string, string> = {
 };
 
 const main = async () => {
+	if (env.role === "agent") {
+		const { startAgentServer } = await import("./agent");
+		await startAgentServer();
+		return;
+	}
+
 	await waitForDatabase();
 	await ensureSchema();
 
 	const { resumeBots, sweepOrphanedBotDirs } = await import("./bots/runner");
 	await sweepOrphanedBotDirs();
 	await resumeBots();
+
+	const { startRemoteSyncLoop } = await import("./bots/remote");
+	const stopSync = startRemoteSyncLoop();
 
 	const server = http.createServer(async (req, res) => {
 		for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
@@ -52,6 +61,7 @@ const main = async () => {
 
 	const shutdown = async () => {
 		console.log("[dockyard] shutting down...");
+		stopSync();
 		server.close();
 		await stopAllBots().catch(() => {});
 		await sql.end({ timeout: 5 }).catch(() => {});

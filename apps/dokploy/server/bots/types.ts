@@ -34,6 +34,7 @@ export type BotRow = {
 	sync_env_file: boolean;
 	restart_policy: RestartPolicy;
 	restart_count: number;
+	server_id: string | null;
 	status: BotStatus;
 	desired_state: "running" | "stopped";
 	exit_code: number | null;
@@ -61,6 +62,8 @@ export type Bot = {
 	syncEnvFile: boolean;
 	restartPolicy: RestartPolicy;
 	restartCount: number;
+	serverId: string | null;
+	serverName: string | null;
 	pid: number | null;
 	memoryBytes: number | null;
 	autoRestartAt: string | null;
@@ -104,6 +107,8 @@ export const toBot = (row: BotRow): Bot => {
 		syncEnvFile: row.sync_env_file ?? true,
 		restartPolicy: policy,
 		restartCount: row.restart_count ?? 0,
+		serverId: row.server_id ?? null,
+		serverName: null,
 		pid: null,
 		memoryBytes: null,
 		autoRestartAt: null,

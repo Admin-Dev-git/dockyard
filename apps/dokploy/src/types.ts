@@ -16,6 +16,26 @@ export type EnvEntryInput = {
 	keepExisting?: boolean;
 };
 
+export type ServerMode = "direct" | "outbound";
+
+export type ServerStatus = "online" | "offline" | "unknown";
+
+export type ServerNode = {
+	id: string;
+	name: string;
+	mode: ServerMode;
+	url: string;
+	hasToken: boolean;
+	status: ServerStatus;
+	osInfo: string | null;
+	runtimes: Record<Runtime, RuntimeInfo> | null;
+	lastError: string | null;
+	lastSeenAt: string | null;
+	createdAt: string;
+	updatedAt: string;
+	botCount?: number;
+};
+
 export type Bot = {
 	id: string;
 	name: string;
@@ -34,6 +54,8 @@ export type Bot = {
 	syncEnvFile: boolean;
 	restartPolicy: RestartPolicy;
 	restartCount: number;
+	serverId: string | null;
+	serverName: string | null;
 	pid: number | null;
 	memoryBytes: number | null;
 	autoRestartAt: string | null;
@@ -99,6 +121,7 @@ export type CreateBotInput = {
 	variables?: EnvEntryInput[];
 	syncEnvFile?: boolean;
 	restartPolicy?: RestartPolicy;
+	serverId?: string;
 	source: BotSource;
 };
 
@@ -154,6 +177,7 @@ export type InspectGitInput = {
 	branch?: string;
 	sshKey?: string;
 	token?: string;
+	serverId?: string;
 };
 
 export type UpgradeAllResult = {

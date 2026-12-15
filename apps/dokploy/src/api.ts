@@ -10,6 +10,7 @@ import type {
 	Runtime,
 	RuntimeInfo,
 	SecurityStatus,
+	ServerNode,
 	SessionInfo,
 	SshKeyPair,
 	UpdateBotInput,
@@ -60,6 +61,23 @@ export const api = {
 		}),
 	logout: () => request<{ ok: true }>("/logout", { method: "POST" }),
 	runtimes: () => request<Record<Runtime, RuntimeInfo>>("/runtimes"),
+	listServers: () => request<ServerNode[]>("/servers"),
+	generateAgentToken: () =>
+		request<{ token: string }>("/servers/generate-token", { method: "POST" }),
+	createServer: (input: {
+		name: string;
+		mode?: "direct" | "outbound";
+		url?: string;
+		token: string;
+	}) =>
+		request<ServerNode>("/servers", {
+			method: "POST",
+			body: JSON.stringify(input),
+		}),
+	pingServer: (id: string) =>
+		request<ServerNode>(`/servers/${id}/ping`, { method: "POST" }),
+	deleteServer: (id: string) =>
+		request<{ ok: true }>(`/servers/${id}`, { method: "DELETE" }),
 	dbHealth: () => request<DatabaseHealth>("/db/health"),
 	security: () => request<SecurityStatus>("/security"),
 	generateSshKey: () =>

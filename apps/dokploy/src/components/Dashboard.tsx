@@ -14,6 +14,7 @@ import {
 	Plus,
 	RefreshCw,
 	Search,
+	Server,
 	ShieldCheck,
 	X,
 	Zap,
@@ -24,6 +25,7 @@ import type {
 	BotStatus,
 	Runtime,
 	RuntimeInfo,
+	ServerNode,
 	SessionInfo,
 } from "../types";
 import { cx } from "../format";
@@ -35,10 +37,11 @@ import { NewServicePage } from "./NewServicePage";
 import { ProjectCanvas } from "./ProjectCanvas";
 import { RunnerPage } from "./RunnerPage";
 import { SecurityPage } from "./SecurityPage";
+import { ServersPage } from "./ServersPage";
 import { ServiceCard } from "./ServiceCard";
 import { Button, IconButton, RuntimeBadge } from "./ui";
 
-type Page = "services" | "runner" | "new" | "database" | "security";
+type Page = "services" | "runner" | "new" | "servers" | "database" | "security";
 type ViewMode = "canvas" | "grid";
 type StatusFilter = "all" | BotStatus;
 
@@ -55,6 +58,7 @@ export const Dashboard = ({
 	const [runtimes, setRuntimes] = useState<Record<Runtime, RuntimeInfo> | null>(
 		null,
 	);
+	const [servers, setServers] = useState<ServerNode[]>([]);
 	const [error, setError] = useState<string | null>(null);
 	const [page, setPage] = useState<Page>("services");
 	const [viewMode, setViewMode] = useState<ViewMode>("canvas");
@@ -74,13 +78,15 @@ export const Dashboard = ({
 
 		const load = async () => {
 			try {
-				const [list, runtimeInfo] = await Promise.all([
+				const [list, runtimeInfo, serverList] = await Promise.all([
 					api.listBots(),
 					api.runtimes(),
+					api.listServers(),
 				]);
 				if (cancelled) return;
 				setBots(list);
 				setRuntimes(runtimeInfo);
+				setServers(serverList);
 				setError(null);
 			} catch (cause) {
 				if (cancelled) return;
@@ -208,6 +214,12 @@ export const Dashboard = ({
 		setPage("database");
 	};
 
+	const openServers = () => {
+		setSelectedId(null);
+		setMobileMenu(false);
+		setPage("servers");
+	};
+
 	const openSecurity = () => {
 		setSelectedId(null);
 		setMobileMenu(false);
@@ -216,6 +228,10 @@ export const Dashboard = ({
 
 	const refreshBots = async () => {
 		setBots(await api.listBots());
+	};
+
+	const refreshServers = async () => {
+		setServers(await api.listServers());
 	};
 
 	const openServices = (botId?: string) => {
@@ -317,6 +333,23 @@ export const Dashboard = ({
 					>
 						<Plus className="size-3.5 text-violet-300" />
 						<span className="flex-1 truncate">New Service</span>
+					</button>
+
+					<button
+						type="button"
+						onClick={openServers}
+						className={cx(
+							"flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-all duration-200",
+							page === "servers"
+								? "bg-white/[0.08] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.07)]"
+								: "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-100",
+						)}
+					>
+						<Server className="size-3.5 text-indigo-300" />
+						<span className="flex-1 truncate">Servers</span>
+						<span className="font-mono text-[10.5px] text-zinc-500">
+							{servers.length + 1}
+						</span>
 					</button>
 
 					<button
@@ -514,9 +547,11 @@ export const Dashboard = ({
 										? "new-service"
 										: page === "runner"
 											? "bot-runner"
-											: page === "database"
-												? "db-health"
-												: "security"}
+											: page === "servers"
+												? "servers"
+												: page === "database"
+													? "db-health"
+													: "security"}
 								</span>
 							</>
 						) : null}
@@ -594,6 +629,7 @@ export const Dashboard = ({
 						{page === "new" && runtimes ? (
 							<NewServicePage
 								runtimes={runtimes}
+								servers={servers}
 								onCreated={(bot) => {
 									setBots((current) => [bot, ...(current ?? [])]);
 									setPage("services");
@@ -609,6 +645,14 @@ export const Dashboard = ({
 								onRefresh={refreshBots}
 								onInspect={(id) => openServices(id)}
 								onCreateNew={openNewService}
+							/>
+						) : page === "servers" ? (
+							<ServersPage
+								servers={servers}
+								bots={bots}
+								localRuntimes={runtimes}
+								onServersChanged={refreshServers}
+								onBack={() => setPage("services")}
 							/>
 						) : page === "database" ? (
 							<DatabasePage onBack={() => setPage("services")} />

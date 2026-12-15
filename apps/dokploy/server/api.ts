@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import packageInfo from "../package.json";
@@ -14,8 +14,23 @@ import { HttpError, methodNotAllowed, readJson, sendJson } from "./http";
 import { execInBot } from "./bots/exec";
 import { clearLog, invalidateRedactor, readLog } from "./bots/log";
 import {
+	type AgentBotSnapshot,
+	handleReverseExecStream,
+	handleReversePoll,
+	handleReverseRegister,
+	handleReverseReply,
+	normalizeServerUrl,
+	pingServerNode,
+	probeRawAgent,
+	remoteClearLog,
+	remoteExecInBot,
+	remoteInspectRepo,
+	remotePrepareSource,
+	remoteReadLog,
+} from "./bots/remote";
+import {
 	enrichBotsWithTelemetry,
-	enrichBotWithTelemetry,
+	enrichSingleBotWithTelemetry,
 	removeBot,
 	restartAllRunningBots,
 	restartBot,
@@ -35,6 +50,7 @@ import {
 	shredAndRemoveDir,
 } from "./bots/secrets";
 import {
+	extractGitCredentialsFromUrl,
 	inspectRepo,
 	normalizeGitToken,
 	normalizeSshKey,
@@ -51,45 +67,10 @@ import {
 	type SourceInput,
 } from "./bots/types";
 import { upgradeAllBots, upgradeBot } from "./bots/upgrade";
+import { detectRuntimes } from "./runtimes";
+import * as serverStore from "./servers/store";
 
 const PACKAGE_VERSION = packageInfo.version;
-
-type RuntimeInfo = { available: boolean; version: string | null };
-let runtimeCache: { at: number; value: Record<Runtime, RuntimeInfo> } | null =
-	null;
-
-const probe = (bin: string, args: string[]): string | null => {
-	try {
-		const result = spawnSync(bin, args, { encoding: "utf8", timeout: 5000 });
-		if (result.status !== 0) return null;
-		const text = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-		return text.split("\n")[0]?.trim() || bin;
-	} catch {
-		return null;
-	}
-};
-
-const detectRuntimes = (): Record<Runtime, RuntimeInfo> => {
-	if (runtimeCache && Date.now() - runtimeCache.at < 60_000) {
-		return runtimeCache.value;
-	}
-	const value = {
-		python: (() => {
-			const version = probe(env.pythonBin, ["--version"]);
-			return { available: !!version, version };
-		})(),
-		go: (() => {
-			const version = probe(env.goBin, ["version"]);
-			return { available: !!version, version };
-		})(),
-		node: (() => {
-			const version = probe(env.nodeBin, ["--version"]);
-			return { available: !!version, version };
-		})(),
-	};
-	runtimeCache = { at: Date.now(), value };
-	return value;
-};
 
 const asRecord = (value: unknown): Record<string, unknown> =>
 	value && typeof value === "object" ? (value as Record<string, unknown>) : {};
@@ -197,6 +178,7 @@ const parseCreateInput = (body: unknown) => {
 	}
 	const restartPolicy = rawPolicy as RestartPolicy;
 	const syncEnvFile = input.syncEnvFile !== false;
+	const serverId = input.serverId ? String(input.serverId).trim() : null;
 
 	if (sourceType === "git") {
 		return {
@@ -207,6 +189,7 @@ const parseCreateInput = (body: unknown) => {
 			envText,
 			syncEnvFile,
 			restartPolicy,
+			serverId,
 			source: {
 				type: "git",
 				url: String(source.url ?? "").trim(),
@@ -226,6 +209,7 @@ const parseCreateInput = (body: unknown) => {
 		envText,
 		syncEnvFile,
 		restartPolicy,
+		serverId,
 		source: {
 			type: "files",
 			files: files.map((file) => {
@@ -246,7 +230,7 @@ const parseCreateInput = (body: unknown) => {
 const requireBot = async (id: string) => {
 	const bot = await store.getBot(id);
 	if (!bot) throw new HttpError(404, "Service not found");
-	return enrichBotWithTelemetry(bot);
+	return enrichSingleBotWithTelemetry(bot);
 };
 
 const route = async (
@@ -296,6 +280,46 @@ const route = async (
 	if (segments.length === 1 && segments[0] === "logout" && method === "POST") {
 		clearSessionCookie(res);
 		return sendJson(res, 200, { ok: true });
+	}
+
+	if (segments.length === 2 && segments[0] === "agent-link") {
+		if (method !== "POST") throw methodNotAllowed();
+		const header = req.headers.authorization ?? "";
+		const rawToken = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+		if (!rawToken) throw new HttpError(401, "Missing worker bearer token");
+		const worker = await serverStore.findServerByToken(rawToken);
+		if (!worker) throw new HttpError(401, "Invalid worker token");
+
+		const action = segments[1];
+		if (action === "register") {
+			const body = asRecord(await readJson(req, 512 * 1024));
+			await handleReverseRegister(
+				worker.id,
+				body as Parameters<typeof handleReverseRegister>[1],
+			);
+			return sendJson(res, 200, { ok: true, serverId: worker.id });
+		}
+		if (action === "poll") {
+			const body = asRecord(await readJson(req, 512 * 1024));
+			const bots =
+				body.bots && typeof body.bots === "object"
+					? (body.bots as Record<string, AgentBotSnapshot>)
+					: undefined;
+			const jobs = await handleReversePoll(worker.id, bots);
+			return sendJson(res, 200, { jobs });
+		}
+		if (action === "reply") {
+			const body = asRecord(await readJson(req, 4 * 1024 * 1024));
+			handleReverseReply(body as Parameters<typeof handleReverseReply>[0]);
+			return sendJson(res, 200, { ok: true });
+		}
+		if (action === "exec-stream") {
+			const jobId = url.searchParams.get("jobId")?.trim() ?? "";
+			if (!jobId) throw new HttpError(400, "Missing jobId");
+			await handleReverseExecStream(req, jobId);
+			return sendJson(res, 200, { ok: true });
+		}
+		throw new HttpError(404, "Unknown agent-link endpoint");
 	}
 
 	const session = getSession(req);
@@ -360,28 +384,166 @@ const route = async (
 		method === "POST"
 	) {
 		const body = asRecord(await readJson(req, 64 * 1024));
+		const inspectInput = {
+			url: String(body.url ?? "").trim(),
+			branch: body.branch ? String(body.branch) : undefined,
+			sshKey: body.sshKey ? String(body.sshKey) : undefined,
+			token: body.token ? String(body.token) : undefined,
+		};
+		const serverId = body.serverId ? String(body.serverId).trim() : null;
 		return sendJson(
 			res,
 			200,
-			await inspectRepo({
-				url: String(body.url ?? "").trim(),
-				branch: body.branch ? String(body.branch) : undefined,
-				sshKey: body.sshKey ? String(body.sshKey) : undefined,
-				token: body.token ? String(body.token) : undefined,
-			}),
+			serverId
+				? await remoteInspectRepo(serverId, inspectInput)
+				: await inspectRepo(inspectInput),
 		);
+	}
+
+	if (
+		segments.length === 2 &&
+		segments[0] === "servers" &&
+		segments[1] === "generate-token" &&
+		method === "POST"
+	) {
+		return sendJson(res, 200, {
+			token: `dk_agent_${randomBytes(24).toString("hex")}`,
+		});
+	}
+
+	if (segments.length === 1 && segments[0] === "servers") {
+		if (method === "GET") {
+			return sendJson(res, 200, await serverStore.listServers());
+		}
+		if (method === "POST") {
+			const body = asRecord(await readJson(req, 32 * 1024));
+			const name = String(body.name ?? "").trim();
+			if (!name) throw new HttpError(400, "Server name is required");
+			if (name.length > 60) throw new HttpError(400, "Server name is too long");
+			const mode = body.mode === "outbound" ? "outbound" : "direct";
+			const url = mode === "outbound" ? "" : normalizeServerUrl(body.url);
+			const token = String(body.token ?? "").trim();
+			if (!token || token.length < 12) {
+				throw new HttpError(
+					400,
+					"Agent token must be at least 12 characters",
+				);
+			}
+			const probe = mode === "outbound" ? null : await probeRawAgent(url, token);
+			const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+			try {
+				const node = await serverStore.insertServer({
+					id,
+					name,
+					mode,
+					url,
+					token,
+					status: probe ? (probe.online ? "online" : "offline") : "unknown",
+					osInfo: probe?.osInfo ?? null,
+					runtimes: probe?.runtimes ?? null,
+					lastError: probe
+						? probe.error
+						: "Waiting for worker agent to connect outbound",
+					lastSeenAt: probe?.online ? new Date() : null,
+				});
+				return sendJson(res, 201, node);
+			} catch (error) {
+				if (store.isUniqueViolation(error)) {
+					throw new HttpError(409, "A server with that name already exists");
+				}
+				throw error;
+			}
+		}
+		throw methodNotAllowed();
+	}
+
+	if (segments.length >= 2 && segments[0] === "servers") {
+		const serverId = segments[1] ?? "";
+		const existing = await serverStore.getServer(serverId);
+		if (!existing) throw new HttpError(404, "Server not found");
+
+		if (segments.length === 2) {
+			if (method === "GET") return sendJson(res, 200, existing);
+			if (method === "PATCH") {
+				const body = asRecord(await readJson(req, 32 * 1024));
+				const patch: { name?: string; url?: string; token?: string } = {};
+				if (body.name !== undefined) {
+					const name = String(body.name).trim();
+					if (!name) throw new HttpError(400, "Server name is required");
+					patch.name = name;
+				}
+				if (body.url !== undefined && existing.mode === "direct") {
+					patch.url = normalizeServerUrl(body.url);
+				}
+				if (body.token !== undefined) {
+					const tok = String(body.token).trim();
+					if (tok) patch.token = tok;
+				}
+				try {
+					await serverStore.updateServerConfig(serverId, patch);
+					return sendJson(
+						res,
+						200,
+						(await pingServerNode(serverId)) ?? existing,
+					);
+				} catch (error) {
+					if (store.isUniqueViolation(error)) {
+						throw new HttpError(409, "A server with that name already exists");
+					}
+					throw error;
+				}
+			}
+			if (method === "DELETE") {
+				const botCount = await serverStore.countBotsOnServer(serverId);
+				if (botCount > 0) {
+					throw new HttpError(
+						409,
+						`Delete the ${botCount} service${botCount === 1 ? "" : "s"} on this server before removing it`,
+					);
+				}
+				await serverStore.deleteServerRow(serverId);
+				return sendJson(res, 200, { ok: true });
+			}
+			throw methodNotAllowed();
+		}
+
+		if (
+			segments.length === 3 &&
+			segments[2] === "ping" &&
+			method === "POST"
+		) {
+			const updated = await pingServerNode(serverId);
+			return sendJson(res, 200, updated ?? existing);
+		}
 	}
 
 	if (segments.length === 1 && segments[0] === "bots") {
 		if (method === "GET") {
-			return sendJson(res, 200, enrichBotsWithTelemetry(await store.listBots()));
+			return sendJson(
+				res,
+				200,
+				await enrichBotsWithTelemetry(await store.listBots()),
+			);
 		}
 		if (method === "POST") {
 			const input = parseCreateInput(await readJson(req));
+			if (input.serverId) {
+				const target = await serverStore.getServer(input.serverId);
+				if (!target) {
+					throw new HttpError(404, "Selected target server not found");
+				}
+			}
 			const bot = await (async () => {
 				const id = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 				try {
-					const prepared = await prepareSource(id, input.source, input.runtime);
+					const prepared = input.serverId
+						? await remotePrepareSource(
+								input.serverId,
+								id,
+								input.source,
+								input.runtime,
+							)
+						: await prepareSource(id, input.source, input.runtime);
 					const entrypoint =
 						input.entrypoint ||
 						prepared.entrypoint ||
@@ -393,9 +555,14 @@ const route = async (
 						input.source.type === "git"
 							? normalizeSshKey(input.source.sshKey) || null
 							: null;
+					const urlInfo =
+						input.source.type === "git"
+							? extractGitCredentialsFromUrl(input.source.url)
+							: null;
 					const gitToken =
 						input.source.type === "git"
 							? (prepared.effectiveToken ??
+								urlInfo?.embeddedToken ??
 								(normalizeGitToken(input.source.token) || null))
 							: null;
 					return await store.insertBot({
@@ -407,7 +574,7 @@ const route = async (
 						startCommand,
 						gitUrl:
 							input.source.type === "git"
-								? (prepared.cleanUrl ?? input.source.url)
+								? (prepared.cleanUrl ?? urlInfo?.cleanUrl ?? input.source.url)
 								: null,
 						gitBranch:
 							input.source.type === "git"
@@ -418,9 +585,12 @@ const route = async (
 						env: input.envText,
 						syncEnvFile: input.syncEnvFile,
 						restartPolicy: input.restartPolicy,
+						serverId: input.serverId,
 					});
 				} catch (error) {
-					await shredAndRemoveDir(path.join(env.botsDir, id));
+					if (!input.serverId) {
+						await shredAndRemoveDir(path.join(env.botsDir, id));
+					}
 					if (store.isUniqueViolation(error)) {
 						throw new HttpError(409, "A service with that name already exists");
 					}
@@ -431,7 +601,7 @@ const route = async (
 			return sendJson(
 				res,
 				201,
-				enrichBotWithTelemetry((await store.getBot(bot.id)) ?? bot),
+				await enrichSingleBotWithTelemetry((await store.getBot(bot.id)) ?? bot),
 			);
 		}
 		throw methodNotAllowed();
@@ -504,7 +674,7 @@ const route = async (
 				}
 				try {
 					const updated = await store.updateBotSettings(id, patch);
-					return sendJson(res, 200, enrichBotWithTelemetry(updated));
+					return sendJson(res, 200, await enrichSingleBotWithTelemetry(updated));
 				} catch (error) {
 					if (store.isUniqueViolation(error)) {
 						throw new HttpError(409, "A service with that name already exists");
@@ -532,9 +702,13 @@ const route = async (
 			invalidateRedactor(id);
 			if (body.restart === true) {
 				await restartBot(updated);
-				return sendJson(res, 200, (await store.getBot(id)) ?? updated);
+				return sendJson(
+					res,
+					200,
+					await enrichSingleBotWithTelemetry((await store.getBot(id)) ?? updated),
+				);
 			}
-			return sendJson(res, 200, updated);
+			return sendJson(res, 200, await enrichSingleBotWithTelemetry(updated));
 		}
 
 		if (
@@ -576,17 +750,19 @@ const route = async (
 					url.searchParams.get("cursor") ?? "0",
 					10,
 				);
+				const safeCursor =
+					Number.isFinite(cursor) && cursor > 0 ? cursor : 0;
 				return sendJson(
 					res,
 					200,
-					await readLog(
-						id,
-						Number.isFinite(cursor) && cursor > 0 ? cursor : 0,
-					),
+					bot.serverId
+						? await remoteReadLog(bot, safeCursor)
+						: await readLog(id, safeCursor),
 				);
 			}
 			if (method === "DELETE") {
-				await clearLog(id);
+				if (bot.serverId) await remoteClearLog(bot);
+				else await clearLog(id);
 				return sendJson(res, 200, { ok: true });
 			}
 			throw methodNotAllowed();
@@ -596,11 +772,17 @@ const route = async (
 			segments[2] === "upgrade" &&
 			method === "POST"
 		) {
-			return sendJson(res, 200, await upgradeBot(bot));
+			return sendJson(
+				res,
+				200,
+				await enrichSingleBotWithTelemetry(await upgradeBot(bot)),
+			);
 		}
 		if (segments.length === 3 && segments[2] === "exec" && method === "POST") {
 			const body = asRecord(await readJson(req, 64 * 1024));
-			return execInBot(req, res, bot, body.command);
+			return bot.serverId
+				? remoteExecInBot(req, res, bot, body.command)
+				: execInBot(req, res, bot, body.command);
 		}
 	}
 

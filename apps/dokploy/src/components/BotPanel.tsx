@@ -681,6 +681,11 @@ export const BotPanel = ({
 							<section>
 								<SectionLabel>Service Details</SectionLabel>
 								<dl className="mt-2 overflow-hidden rounded-xl border border-white/[0.07] bg-[#0d0e14]">
+									<Row label="Server">
+										<span className="font-medium text-sky-200">
+											{bot.serverName ?? "Primary Server (Local)"}
+										</span>
+									</Row>
 									<Row label="Runtime">{RUNTIME_META[bot.runtime].label}</Row>
 									<Row label="Entrypoint">
 										<span className="font-mono">{bot.entrypoint}</span>

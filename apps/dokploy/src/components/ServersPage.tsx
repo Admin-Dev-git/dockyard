@@ -14,9 +14,16 @@ import {
 	Trash2,
 } from "lucide-react";
 import { api, ApiError } from "../api";
-import type { Bot, Runtime, RuntimeInfo, ServerNode } from "../types";
+import type {
+	Bot,
+	NodeResources,
+	Runtime,
+	RuntimeInfo,
+	ServerNode,
+} from "../types";
 import { cx, formatRelative } from "../format";
 import { RUNTIME_META } from "../runtime";
+import { formatDiskSummary, formatRamSummary } from "./ServerCapacityPanel";
 import {
 	Button,
 	ConfirmDialog,
@@ -46,12 +53,14 @@ export const ServersPage = ({
 	servers,
 	bots,
 	localRuntimes,
+	localResources,
 	onServersChanged,
 	onBack,
 }: {
 	servers: ServerNode[];
 	bots: Bot[] | null;
 	localRuntimes: Record<Runtime, RuntimeInfo> | null;
+	localResources: NodeResources | null;
 	onServersChanged: () => Promise<void>;
 	onBack: () => void;
 }) => {
@@ -298,6 +307,13 @@ export const ServersPage = ({
 										Built-in host runner · {localRunning}/{localBotCount} bots
 										running
 									</p>
+									{localResources ? (
+										<p className="mt-0.5 font-mono text-[10.5px] text-zinc-400">
+											{formatDiskSummary(localResources) ?? "Disk n/a"} ·{" "}
+											{formatRamSummary(localResources) ?? "RAM n/a"} ·{" "}
+											{localResources.cpus} vCPU
+										</p>
+									) : null}
 								</div>
 							</div>
 							<span className="rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[10.5px] text-zinc-400">

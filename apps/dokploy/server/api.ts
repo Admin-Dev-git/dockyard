@@ -69,6 +69,7 @@ import {
 import { upgradeAllBots, upgradeBot } from "./bots/upgrade";
 import { detectRuntimes } from "./runtimes";
 import * as serverStore from "./servers/store";
+import { getNodeResources } from "./system";
 
 const PACKAGE_VERSION = packageInfo.version;
 
@@ -305,7 +306,18 @@ const route = async (
 				body.bots && typeof body.bots === "object"
 					? (body.bots as Record<string, AgentBotSnapshot>)
 					: undefined;
-			const jobs = await handleReversePoll(worker.id, bots);
+			const osInfo =
+				typeof body.osInfo === "string" ? body.osInfo : undefined;
+			const resources =
+				body.resources && typeof body.resources === "object"
+					? (body.resources as Parameters<
+							typeof handleReverseRegister
+						>[1]["resources"])
+					: undefined;
+			const jobs = await handleReversePoll(worker.id, bots, {
+				osInfo,
+				resources,
+			});
 			return sendJson(res, 200, { jobs });
 		}
 		if (action === "reply") {
@@ -327,6 +339,10 @@ const route = async (
 
 	if (segments.length === 1 && segments[0] === "runtimes" && method === "GET") {
 		return sendJson(res, 200, detectRuntimes());
+	}
+
+	if (segments.length === 1 && segments[0] === "system" && method === "GET") {
+		return sendJson(res, 200, getNodeResources(env.botsDir));
 	}
 
 	if (
@@ -441,6 +457,7 @@ const route = async (
 					status: probe ? (probe.online ? "online" : "offline") : "unknown",
 					osInfo: probe?.osInfo ?? null,
 					runtimes: probe?.runtimes ?? null,
+					resources: probe?.resources ?? null,
 					lastError: probe
 						? probe.error
 						: "Waiting for worker agent to connect outbound",

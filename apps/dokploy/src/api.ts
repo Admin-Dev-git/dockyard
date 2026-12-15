@@ -6,6 +6,7 @@ import type {
 	InspectGitInput,
 	LoginResult,
 	LogsPage,
+	NodeResources,
 	RepoInspection,
 	Runtime,
 	RuntimeInfo,
@@ -61,6 +62,7 @@ export const api = {
 		}),
 	logout: () => request<{ ok: true }>("/logout", { method: "POST" }),
 	runtimes: () => request<Record<Runtime, RuntimeInfo>>("/runtimes"),
+	system: () => request<NodeResources>("/system"),
 	listServers: () => request<ServerNode[]>("/servers"),
 	generateAgentToken: () =>
 		request<{ token: string }>("/servers/generate-token", { method: "POST" }),

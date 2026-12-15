@@ -3,6 +3,7 @@ import { decryptSecret, encryptSecret } from "../bots/secrets";
 import type { Runtime } from "../bots/types";
 import { sql } from "../db";
 import { hashToken } from "../env";
+import type { NodeResources } from "../system";
 
 export type ServerMode = "direct" | "outbound";
 export type ServerStatus = "online" | "offline" | "unknown";
@@ -22,6 +23,7 @@ export type ServerRow = {
 	status: ServerStatus;
 	os_info: string | null;
 	runtimes_json: string | null;
+	resources_json: string | null;
 	last_error: string | null;
 	last_seen_at: Date | null;
 	created_at: Date;
@@ -37,6 +39,7 @@ export type ServerNode = {
 	status: ServerStatus;
 	osInfo: string | null;
 	runtimes: ServerRuntimes | null;
+	resources: NodeResources | null;
 	lastError: string | null;
 	lastSeenAt: string | null;
 	createdAt: string;
@@ -53,6 +56,15 @@ const parseRuntimes = (raw: string | null): ServerRuntimes | null => {
 	}
 };
 
+const parseResources = (raw: string | null): NodeResources | null => {
+	if (!raw) return null;
+	try {
+		return JSON.parse(raw) as NodeResources;
+	} catch {
+		return null;
+	}
+};
+
 export const toServerNode = (row: ServerRow): ServerNode => ({
 	id: row.id,
 	name: row.name,
@@ -62,6 +74,7 @@ export const toServerNode = (row: ServerRow): ServerNode => ({
 	status: row.status,
 	osInfo: row.os_info,
 	runtimes: parseRuntimes(row.runtimes_json),
+	resources: parseResources(row.resources_json),
 	lastError: row.last_error,
 	lastSeenAt: row.last_seen_at ? row.last_seen_at.toISOString() : null,
 	createdAt: row.created_at.toISOString(),
@@ -163,19 +176,21 @@ export const insertServer = async (input: {
 	status: ServerStatus;
 	osInfo: string | null;
 	runtimes: ServerRuntimes | null;
+	resources?: NodeResources | null;
 	lastError: string | null;
 	lastSeenAt: Date | null;
 }): Promise<ServerNode> => {
 	const encryptedToken = encryptSecret(input.token);
 	const tokenHash = hashToken(input.token);
 	const runtimesJson = input.runtimes ? JSON.stringify(input.runtimes) : null;
+	const resourcesJson = input.resources ? JSON.stringify(input.resources) : null;
 	const [row] = await sql<ServerRow[]>`
 		insert into servers (
-			id, name, mode, url, token, token_hash, status, os_info, runtimes_json, last_error, last_seen_at
+			id, name, mode, url, token, token_hash, status, os_info, runtimes_json, resources_json, last_error, last_seen_at
 		)
 		values (
 			${input.id}, ${input.name}, ${input.mode}, ${input.url}, ${encryptedToken},
-			${tokenHash}, ${input.status}, ${input.osInfo}, ${runtimesJson}, ${input.lastError}, ${input.lastSeenAt}
+			${tokenHash}, ${input.status}, ${input.osInfo}, ${runtimesJson}, ${resourcesJson}, ${input.lastError}, ${input.lastSeenAt}
 		)
 		returning *
 	`;
@@ -188,6 +203,7 @@ export const updateServerHealth = async (
 		status: ServerStatus;
 		osInfo?: string | null;
 		runtimes?: ServerRuntimes | null;
+		resources?: NodeResources | null;
 		lastError: string | null;
 		lastSeenAt?: Date | null;
 	},
@@ -198,6 +214,12 @@ export const updateServerHealth = async (
 				? JSON.stringify(patch.runtimes)
 				: null
 			: undefined;
+	const resourcesJson =
+		patch.resources !== undefined
+			? patch.resources
+				? JSON.stringify(patch.resources)
+				: null
+			: undefined;
 	const [row] = await sql<ServerRow[]>`
 		update servers set
 			status = ${patch.status},
@@ -205,6 +227,8 @@ export const updateServerHealth = async (
 				then ${patch.osInfo ?? null} else os_info end,
 			runtimes_json = case when ${runtimesJson !== undefined}
 				then ${runtimesJson ?? null} else runtimes_json end,
+			resources_json = case when ${resourcesJson !== undefined}
+				then ${resourcesJson ?? null} else resources_json end,
 			last_error = ${patch.lastError},
 			last_seen_at = case when ${patch.lastSeenAt !== undefined}
 				then ${patch.lastSeenAt ?? null} else last_seen_at end,

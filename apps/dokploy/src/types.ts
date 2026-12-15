@@ -16,6 +16,15 @@ export type EnvEntryInput = {
 	keepExisting?: boolean;
 };
 
+export type NodeResources = {
+	osInfo: string;
+	cpus: number;
+	ramTotalBytes: number;
+	ramFreeBytes: number;
+	diskTotalBytes: number | null;
+	diskFreeBytes: number | null;
+};
+
 export type ServerMode = "direct" | "outbound";
 
 export type ServerStatus = "online" | "offline" | "unknown";
@@ -29,6 +38,7 @@ export type ServerNode = {
 	status: ServerStatus;
 	osInfo: string | null;
 	runtimes: Record<Runtime, RuntimeInfo> | null;
+	resources?: NodeResources | null;
 	lastError: string | null;
 	lastSeenAt: string | null;
 	createdAt: string;

@@ -16,6 +16,7 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import packageInfo from "../package.json";
+import { getNodeResources } from "./system";
 import {
 	buildMergedDotenv,
 	createRedactor,
@@ -803,14 +804,15 @@ const healthPayload = () => {
 	const runningCount = [...bots.values()].filter(
 		(b) => b.status === "running",
 	).length;
-	const totalRamGb = (os.totalmem() / (1024 * 1024 * 1024)).toFixed(1);
+	const resources = getNodeResources(env.botsDir);
 	return {
 		ok: true,
 		role: "agent",
 		mode: env.panelUrl ? "outbound" : "direct",
 		version: packageInfo.version,
 		hostname: os.hostname(),
-		osInfo: `${os.platform()} ${os.arch()} · ${os.cpus().length} vCPU · ${totalRamGb} GB RAM`,
+		osInfo: resources.osInfo,
+		resources,
 		runtimes: detectRuntimes(),
 		botCount: bots.size,
 		runningCount,
@@ -1450,13 +1452,18 @@ const startReverseLinkLoop = (isStopped: () => boolean) => {
 					console.log("[dockyard-agent] reverse link connected to panel");
 				}
 
+				const resources = getNodeResources(env.botsDir);
 				const pollRes = await fetch(`${env.panelUrl}/api/agent-link/poll`, {
 					method: "POST",
 					headers: {
 						authorization: `Bearer ${env.agentToken}`,
 						"content-type": "application/json",
 					},
-					body: JSON.stringify({ bots: snapshotAllBots() }),
+					body: JSON.stringify({
+						osInfo: resources.osInfo,
+						resources,
+						bots: snapshotAllBots(),
+					}),
 				});
 				if (!pollRes.ok) {
 					if (pollRes.status === 401) registered = false;

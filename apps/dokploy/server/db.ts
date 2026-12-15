@@ -36,6 +36,7 @@ export async function ensureSchema(): Promise<void> {
 			status text not null default 'unknown',
 			os_info text,
 			runtimes_json text,
+			resources_json text,
 			last_error text,
 			last_seen_at timestamptz,
 			created_at timestamptz not null default now(),
@@ -44,6 +45,7 @@ export async function ensureSchema(): Promise<void> {
 	`;
 	await sql`alter table servers add column if not exists mode text not null default 'direct'`;
 	await sql`alter table servers add column if not exists token_hash text`;
+	await sql`alter table servers add column if not exists resources_json text`;
 	await sql`
 		create unique index if not exists servers_name_key
 		on servers (lower(name))

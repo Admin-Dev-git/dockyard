@@ -4,6 +4,7 @@ import type { ReverseJob } from "../agent";
 import { HttpError } from "../http";
 import * as serverStore from "../servers/store";
 import type { ServerRuntimes } from "../servers/store";
+import type { NodeResources } from "../system";
 import type { LogPage } from "./log";
 import type { PreparedSource, RepoInspection } from "./source";
 import * as store from "./store";
@@ -14,6 +15,7 @@ type AgentHealthResponse = {
 	version?: string;
 	hostname?: string;
 	osInfo?: string;
+	resources?: NodeResources;
 	runtimes?: ServerRuntimes;
 	botCount?: number;
 	runningCount?: number;
@@ -225,6 +227,7 @@ export const probeRawAgent = async (url: string, token: string) => {
 				online: false as const,
 				osInfo: null,
 				runtimes: null,
+				resources: null,
 				error: body?.error ?? `HTTP ${res.status}`,
 			};
 		}
@@ -232,6 +235,7 @@ export const probeRawAgent = async (url: string, token: string) => {
 			online: true as const,
 			osInfo: body.osInfo ?? body.hostname ?? "Connected Linux worker",
 			runtimes: body.runtimes ?? null,
+			resources: body.resources ?? null,
 			error: null,
 		};
 	} catch (error) {
@@ -239,6 +243,7 @@ export const probeRawAgent = async (url: string, token: string) => {
 			online: false as const,
 			osInfo: null,
 			runtimes: null,
+			resources: null,
 			error:
 				error instanceof Error ? error.message : "Could not reach worker agent",
 		};
@@ -266,6 +271,7 @@ export const pingServerNode = async (serverId: string) => {
 			? {
 					osInfo: probe.osInfo,
 					runtimes: probe.runtimes,
+					resources: probe.resources,
 					lastSeenAt: new Date(),
 				}
 			: {}),
@@ -598,6 +604,7 @@ export const handleReverseRegister = async (
 	body: {
 		osInfo?: string;
 		hostname?: string;
+		resources?: NodeResources;
 		runtimes?: ServerRuntimes;
 		bots?: Record<string, AgentBotSnapshot>;
 	},
@@ -607,6 +614,7 @@ export const handleReverseRegister = async (
 		status: "online",
 		osInfo: body.osInfo ?? body.hostname ?? "Outbound worker",
 		runtimes: body.runtimes ?? null,
+		resources: body.resources ?? null,
 		lastSeenAt: new Date(),
 		lastError: null,
 	});
@@ -616,11 +624,14 @@ export const handleReverseRegister = async (
 export const handleReversePoll = async (
 	serverId: string,
 	snapshots?: Record<string, AgentBotSnapshot>,
+	meta?: { osInfo?: string; resources?: NodeResources },
 ): Promise<ReverseJob[]> => {
 	lastReverseHeartbeat.set(serverId, Date.now());
 	await serverStore
 		.updateServerHealth(serverId, {
 			status: "online",
+			...(meta?.osInfo ? { osInfo: meta.osInfo } : {}),
+			...(meta?.resources ? { resources: meta.resources } : {}),
 			lastSeenAt: new Date(),
 			lastError: null,
 		})
@@ -750,6 +761,7 @@ export const syncRemoteServersOnce = async () => {
 					status: "online",
 					osInfo: health.osInfo,
 					runtimes: health.runtimes,
+					resources: health.resources,
 					lastSeenAt: new Date(),
 					lastError: null,
 				});

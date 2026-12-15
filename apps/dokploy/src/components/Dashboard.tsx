@@ -23,6 +23,7 @@ import { api, ApiError } from "../api";
 import type {
 	Bot as BotType,
 	BotStatus,
+	NodeResources,
 	Runtime,
 	RuntimeInfo,
 	ServerNode,
@@ -58,6 +59,9 @@ export const Dashboard = ({
 	const [runtimes, setRuntimes] = useState<Record<Runtime, RuntimeInfo> | null>(
 		null,
 	);
+	const [localResources, setLocalResources] = useState<NodeResources | null>(
+		null,
+	);
 	const [servers, setServers] = useState<ServerNode[]>([]);
 	const [error, setError] = useState<string | null>(null);
 	const [page, setPage] = useState<Page>("services");
@@ -78,14 +82,16 @@ export const Dashboard = ({
 
 		const load = async () => {
 			try {
-				const [list, runtimeInfo, serverList] = await Promise.all([
+				const [list, runtimeInfo, systemInfo, serverList] = await Promise.all([
 					api.listBots(),
 					api.runtimes(),
+					api.system().catch(() => null),
 					api.listServers(),
 				]);
 				if (cancelled) return;
 				setBots(list);
 				setRuntimes(runtimeInfo);
+				if (systemInfo) setLocalResources(systemInfo);
 				setServers(serverList);
 				setError(null);
 			} catch (cause) {
@@ -629,6 +635,8 @@ export const Dashboard = ({
 						{page === "new" && runtimes ? (
 							<NewServicePage
 								runtimes={runtimes}
+								localResources={localResources}
+								localBotCount={(bots ?? []).filter((b) => !b.serverId).length}
 								servers={servers}
 								onCreated={(bot) => {
 									setBots((current) => [bot, ...(current ?? [])]);
@@ -651,6 +659,7 @@ export const Dashboard = ({
 								servers={servers}
 								bots={bots}
 								localRuntimes={runtimes}
+								localResources={localResources}
 								onServersChanged={refreshServers}
 								onBack={() => setPage("services")}
 							/>

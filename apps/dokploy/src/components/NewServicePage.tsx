@@ -3,13 +3,16 @@ import {
 	AlertTriangle,
 	ArrowLeft,
 	CheckCircle2,
+	Cpu,
 	Eye,
 	EyeOff,
 	FileText,
 	FileUp,
 	GitBranch,
 	Globe2,
+	HardDrive,
 	KeyRound,
+	Link2,
 	Loader2,
 	Lock,
 	Plus,
@@ -25,6 +28,7 @@ import { api, ApiError } from "../api";
 import type {
 	Bot,
 	EnvEntryInput,
+	NodeResources,
 	RepoInspection,
 	RestartPolicy,
 	Runtime,
@@ -32,6 +36,11 @@ import type {
 	ServerNode,
 } from "../types";
 import { cx, formatBytes } from "../format";
+import {
+	formatDiskSummary,
+	formatRamSummary,
+	ServerCapacityPanel,
+} from "./ServerCapacityPanel";
 import { SshKeyPanel } from "./SshKeyPanel";
 import { parseEnvLines } from "./VariablesManager";
 import {
@@ -192,11 +201,15 @@ const isEnvFilename = (filename: string) => {
 
 export const NewServicePage = ({
 	runtimes,
+	localResources,
+	localBotCount,
 	servers,
 	onCreated,
 	onBack,
 }: {
 	runtimes: Record<Runtime, RuntimeInfo>;
+	localResources: NodeResources | null;
+	localBotCount: number;
 	servers: ServerNode[];
 	onCreated: (bot: Bot) => void;
 	onBack: () => void;
@@ -1189,26 +1202,163 @@ export const NewServicePage = ({
 							2. Service Identity & Runtime
 						</h2>
 						<div className="flex flex-col gap-4">
-							{servers.length > 0 ? (
-								<Field
-									label="Target Server"
-									hint="Deploy locally or onto any connected Worker Agent server"
-								>
-									<select
-										value={serverId}
-										onChange={(event) => setServerId(event.target.value)}
-										className="h-9 w-full rounded-lg border border-white/[0.09] bg-[#090a0f] px-3 text-sm text-zinc-100 focus:border-violet-400/60 focus:outline-none"
-									>
-										<option value="">Primary Server (Local)</option>
-										{servers.map((srv) => (
-											<option key={srv.id} value={srv.id}>
-												{srv.name} ({srv.status}) —{" "}
-												{srv.mode === "outbound" ? "Reverse Link" : srv.url}
-											</option>
-										))}
-									</select>
-								</Field>
-							) : null}
+							<div>
+								<div className="mb-1.5 flex items-center justify-between gap-2">
+									<span className="text-[11px] font-medium tracking-wide text-zinc-400">
+										Choose Server
+									</span>
+									<span className="text-[10.5px] text-zinc-500">
+										{servers.length + 1} node{servers.length === 0 ? "" : "s"}{" "}
+										available
+									</span>
+								</div>
+
+								<div className="grid gap-2.5 sm:grid-cols-2">
+									{/* Local Primary Server Box */}
+									{(() => {
+										const active = serverId === "";
+										const diskText = formatDiskSummary(localResources);
+										const ramText = formatRamSummary(localResources);
+										return (
+											<button
+												type="button"
+												onClick={() => setServerId("")}
+												aria-pressed={active}
+												className={cx(
+													"flex flex-col gap-2 rounded-xl border p-3 text-left transition-all duration-200",
+													active
+														? "border-violet-400/50 bg-violet-500/[0.1] shadow-[0_10px_24px_-14px_rgba(139,92,246,0.7)]"
+														: "border-white/[0.08] bg-[#090a0f] hover:border-white/[0.16]",
+												)}
+											>
+												<div className="flex items-start justify-between gap-2">
+													<div className="flex min-w-0 items-center gap-2">
+														<span className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-violet-400/30 bg-violet-500/15 text-violet-200">
+															<Cpu className="size-3.5" />
+														</span>
+														<div className="min-w-0">
+															<p className="truncate text-[12.5px] font-semibold text-zinc-100">
+																Primary Server (Local)
+															</p>
+															<p className="text-[10px] text-zinc-500">
+																Local host · {localBotCount} service
+																{localBotCount === 1 ? "" : "s"}
+															</p>
+														</div>
+													</div>
+													<span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-300">
+														<span className="size-1.5 rounded-full bg-emerald-400" />
+														Online
+													</span>
+												</div>
+												<div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.05] pt-2 font-mono text-[10px] text-zinc-400">
+													<span className="inline-flex items-center gap-1">
+														<HardDrive className="size-3 text-violet-300" />
+														{diskText ?? "Loading disk…"}
+													</span>
+													{ramText ? (
+														<span className="text-zinc-500">{ramText}</span>
+													) : null}
+												</div>
+											</button>
+										);
+									})()}
+
+									{/* Connected Worker Boxes */}
+									{servers.map((srv) => {
+										const active = serverId === srv.id;
+										const online = srv.status === "online";
+										const diskText = formatDiskSummary(srv.resources);
+										const ramText = formatRamSummary(srv.resources);
+										const count = srv.botCount ?? 0;
+										return (
+											<button
+												key={srv.id}
+												type="button"
+												onClick={() => setServerId(srv.id)}
+												aria-pressed={active}
+												className={cx(
+													"flex flex-col gap-2 rounded-xl border p-3 text-left transition-all duration-200",
+													active
+														? "border-violet-400/50 bg-violet-500/[0.1] shadow-[0_10px_24px_-14px_rgba(139,92,246,0.7)]"
+														: "border-white/[0.08] bg-[#090a0f] hover:border-white/[0.16]",
+												)}
+											>
+												<div className="flex items-start justify-between gap-2">
+													<div className="flex min-w-0 items-center gap-2">
+														<span
+															className={cx(
+																"flex size-7 shrink-0 items-center justify-center rounded-lg border",
+																online
+																	? "border-indigo-400/30 bg-indigo-500/15 text-indigo-200"
+																	: "border-rose-400/25 bg-rose-500/10 text-rose-300",
+															)}
+														>
+															{srv.mode === "outbound" ? (
+																<Link2 className="size-3.5" />
+															) : (
+																<Globe2 className="size-3.5" />
+															)}
+														</span>
+														<div className="min-w-0">
+															<p className="truncate text-[12.5px] font-semibold text-zinc-100">
+																{srv.name}
+															</p>
+															<p className="truncate text-[10px] text-zinc-500">
+																{srv.mode === "outbound"
+																	? "Reverse Link"
+																	: "Direct URL"}{" "}
+																· {count} service{count === 1 ? "" : "s"}
+															</p>
+														</div>
+													</div>
+													<span
+														className={cx(
+															"inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9.5px] font-medium",
+															online
+																? "border-emerald-400/25 bg-emerald-400/10 text-emerald-300"
+																: "border-rose-400/25 bg-rose-500/10 text-rose-300",
+														)}
+													>
+														<span
+															className={cx(
+																"size-1.5 rounded-full",
+																online ? "bg-emerald-400" : "bg-rose-400",
+															)}
+														/>
+														{online ? "Online" : "Offline"}
+													</span>
+												</div>
+												<div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/[0.05] pt-2 font-mono text-[10px] text-zinc-400">
+													<span className="inline-flex items-center gap-1">
+														<HardDrive className="size-3 text-indigo-300" />
+														{diskText ??
+															srv.osInfo ??
+															"Waiting for worker"}
+													</span>
+													{ramText ? (
+														<span className="text-zinc-500">{ramText}</span>
+													) : null}
+												</div>
+											</button>
+										);
+									})}
+								</div>
+
+								{/* Selected Server Space & Specs Box */}
+								<div className="mt-2.5">
+									<ServerCapacityPanel
+										selectedServer={
+											serverId
+												? (servers.find((s) => s.id === serverId) ?? null)
+												: null
+										}
+										localResources={localResources}
+										localRuntimes={runtimes}
+										localBotCount={localBotCount}
+									/>
+								</div>
+							</div>
 
 							<Field
 								label="Service Name"

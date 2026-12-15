@@ -184,6 +184,7 @@ export type SecretRedactor = (text: string) => string;
 export const createRedactor = (options?: {
 	envText?: string;
 	sshKey?: string | null;
+	gitToken?: string | null;
 	extraSecrets?: string[];
 }): SecretRedactor => {
 	const entries = options?.envText ? parseEnvEntries(options.envText) : [];
@@ -212,6 +213,12 @@ export const createRedactor = (options?: {
 				exactSecrets.add(trimmed);
 			}
 		}
+	}
+
+	if (options?.gitToken && options.gitToken.trim().length >= 4) {
+		const token = options.gitToken.trim();
+		exactSecrets.add(token);
+		exactSecrets.add(encodeURIComponent(token));
 	}
 
 	for (const extra of options?.extraSecrets ?? []) {

@@ -689,13 +689,17 @@ export const BotPanel = ({
 										)}
 									</Row>
 									{bot.sourceType === "git" ? (
-										<Row label="SSH deploy key">
+										<Row label="Git credentials">
 											{bot.hasSshKey ? (
 												<span className="text-emerald-300">
-													Encrypted on file
+													Encrypted SSH deploy key
+												</span>
+											) : bot.hasGitToken ? (
+												<span className="text-emerald-300">
+													Encrypted HTTPS token
 												</span>
 											) : (
-												<span className="text-zinc-500">Not configured</span>
+												<span className="text-zinc-500">Public access</span>
 											)}
 										</Row>
 									) : null}

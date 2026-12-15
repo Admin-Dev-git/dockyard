@@ -47,7 +47,10 @@ export const isSshUrl = (raw: string) =>
 	/^(?:git\+)?ssh:\/\/[^\s]+$/i.test(raw) || scpLike.test(raw);
 
 export const assertGitUrl = (raw: string) => {
-	const url = String(raw ?? "").trim();
+	let url = String(raw ?? "").trim();
+	if (/^git\+ssh:\/\//i.test(url)) {
+		url = url.replace(/^git\+ssh:\/\//i, "ssh://");
+	}
 	const https = /^https:\/\/[^\s]+$/i.test(url);
 	const ssh = isSshUrl(url);
 	if (!https && !ssh) {
@@ -58,6 +61,40 @@ export const assertGitUrl = (raw: string) => {
 	}
 	if (url.length > 500) throw new HttpError(400, "Git URL is too long");
 	return url;
+};
+
+/** Strips any embedded user/token credentials from an HTTPS git URL so secrets are never persisted in git_url. */
+export const extractGitCredentialsFromUrl = (rawUrl: string) => {
+	if (!/^https:\/\//i.test(rawUrl)) {
+		return { cleanUrl: rawUrl, embeddedToken: null as string | null };
+	}
+	try {
+		const parsed = new URL(rawUrl);
+		const embedded = parsed.password || parsed.username || "";
+		if (!embedded) {
+			return { cleanUrl: rawUrl, embeddedToken: null as string | null };
+		}
+		parsed.username = "";
+		parsed.password = "";
+		return {
+			cleanUrl: parsed.toString(),
+			embeddedToken: decodeURIComponent(embedded),
+		};
+	} catch {
+		return { cleanUrl: rawUrl, embeddedToken: null as string | null };
+	}
+};
+
+export const normalizeGitToken = (raw: unknown) => {
+	const token = String(raw ?? "").trim();
+	if (!token) return "";
+	if (token.length > 4096) {
+		throw new HttpError(400, "Access token is too long");
+	}
+	if (/[\r\n\0]/.test(token)) {
+		throw new HttpError(400, "Access token contains invalid characters");
+	}
+	return token;
 };
 
 export const normalizeSshKey = (raw: unknown) => {
@@ -75,7 +112,10 @@ export const normalizeSshKey = (raw: unknown) => {
 			"SSH key must be an unencrypted private key in PEM or OpenSSH format",
 		);
 	}
-	if (/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*ENCRYPTION/.test(key)) {
+	if (
+		/-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(key) ||
+		/Proc-Type:\s*4,ENCRYPTED/i.test(key)
+	) {
 		throw new HttpError(
 			400,
 			"The SSH key appears to be passphrase-protected; use an unencrypted deploy key",
@@ -84,42 +124,70 @@ export const normalizeSshKey = (raw: unknown) => {
 	return `${key}\n`;
 };
 
-type SshContext = { directory: string; environment: Record<string, string> };
+type GitAuthContext = { directory: string; environment: Record<string, string> };
 
-const createSshContext = async (key: string): Promise<SshContext> => {
+const createGitAuthContext = async (options: {
+	sshKey?: string | null;
+	token?: string | null;
+}): Promise<GitAuthContext | null> => {
+	const sshKey = options.sshKey || null;
+	const token = options.token || null;
+	if (!sshKey && !token) return null;
+
 	const directory = await mkdtemp(path.join(tmpdir(), "dockyard-git-"));
-	const keyFile = path.join(directory, "id_key");
-	const knownHosts = path.join(directory, "known_hosts");
-	await writeFile(keyFile, key, { mode: 0o600 });
-	await chmod(keyFile, 0o600);
-	await writeFile(knownHosts, "");
-	const command = [
-		"ssh",
-		"-i",
-		`'${keyFile}'`,
-		"-o",
-		"IdentitiesOnly=yes",
-		"-o",
-		"BatchMode=yes",
-		"-o",
-		"StrictHostKeyChecking=accept-new",
-		"-o",
-		`UserKnownHostsFile='${knownHosts}'`,
-		"-o",
-		"ConnectTimeout=20",
-	].join(" ");
-	return {
-		directory,
-		environment: {
-			HOME: directory,
-			GIT_SSH_COMMAND: command,
-		},
+	await chmod(directory, 0o700).catch(() => {});
+	const environment: Record<string, string> = {
+		HOME: directory,
 	};
+
+	if (sshKey) {
+		const keyFile = path.join(directory, "id_key");
+		const knownHosts = path.join(directory, "known_hosts");
+		await writeFile(keyFile, sshKey, { mode: 0o600 });
+		await chmod(keyFile, 0o600);
+		await writeFile(knownHosts, "", { mode: 0o600 });
+		environment.GIT_SSH_COMMAND = [
+			"ssh",
+			"-F",
+			"/dev/null",
+			"-i",
+			`'${keyFile}'`,
+			"-o",
+			"IdentitiesOnly=yes",
+			"-o",
+			"BatchMode=yes",
+			"-o",
+			"StrictHostKeyChecking=accept-new",
+			"-o",
+			`UserKnownHostsFile='${knownHosts}'`,
+			"-o",
+			"ConnectTimeout=20",
+		].join(" ");
+	}
+
+	if (token) {
+		const askpassFile = path.join(directory, "askpass.sh");
+		const script = [
+			"#!/bin/sh",
+			'case "$1" in',
+			'  *Username*|*username*) printf "%s\\n" "x-access-token" ;;',
+			'  *) printf "%s\\n" "$DOCKYARD_GIT_ASKPASS_TOKEN" ;;',
+			"esac",
+			"",
+		].join("\n");
+		await writeFile(askpassFile, script, { mode: 0o700 });
+		await chmod(askpassFile, 0o700);
+		environment.GIT_ASKPASS = askpassFile;
+		environment.DOCKYARD_GIT_ASKPASS_TOKEN = token;
+	}
+
+	return { directory, environment };
 };
 
-const cleanupSshContext = async (context: SshContext | null) => {
+const cleanupGitAuthContext = async (context: GitAuthContext | null) => {
 	if (!context) return;
 	await shredFile(path.join(context.directory, "id_key")).catch(() => {});
+	await shredFile(path.join(context.directory, "askpass.sh")).catch(() => {});
 	await rm(context.directory, { recursive: true, force: true }).catch(() => {});
 };
 
@@ -129,13 +197,19 @@ export const cloneRepo = async (
 	destination: string,
 	sshKey?: string | null,
 	timeoutMs = 180_000,
+	token?: string | null,
 ) => {
-	const context = sshKey ? await createSshContext(sshKey) : null;
+	const { cleanUrl, embeddedToken } = extractGitCredentialsFromUrl(url);
+	const effectiveToken = token || embeddedToken || null;
+	const context = await createGitAuthContext({
+		sshKey,
+		token: effectiveToken,
+	});
 	try {
 		await new Promise<void>((resolve, reject) => {
 			const args = ["clone", "--depth", "1", "--single-branch"];
 			if (branch) args.push("--branch", branch);
-			args.push("--", url, destination);
+			args.push("--", cleanUrl, destination);
 
 			const child = spawn("git", args, {
 				stdio: ["ignore", "pipe", "pipe"],
@@ -143,7 +217,7 @@ export const cloneRepo = async (
 					...process.env,
 					GIT_TERMINAL_PROMPT: "0",
 					HOME: context?.environment.HOME ?? env.botsDir,
-					...(context ? { GIT_SSH_COMMAND: context.environment.GIT_SSH_COMMAND } : {}),
+					...(context?.environment ?? {}),
 				},
 			});
 
@@ -167,7 +241,7 @@ export const cloneRepo = async (
 				clearTimeout(timer);
 				if (code === 0) resolve();
 				else {
-					const redact = createRedactor({ sshKey });
+					const redact = createRedactor({ sshKey, gitToken: effectiveToken });
 					const detail = timedOut
 						? `timed out after ${Math.round(timeoutMs / 1000)}s`
 						: redact(output.trim().split("\n").slice(-3).join(" ")) ||
@@ -177,7 +251,7 @@ export const cloneRepo = async (
 			});
 		});
 	} finally {
-		await cleanupSshContext(context);
+		await cleanupGitAuthContext(context);
 	}
 };
 
@@ -484,10 +558,12 @@ export const inspectRepo = async ({
 	url,
 	branch,
 	sshKey,
+	token,
 }: {
 	url: string;
 	branch?: string;
 	sshKey?: string | null;
+	token?: string | null;
 }): Promise<RepoInspection> => {
 	const repoUrl = assertGitUrl(url);
 	const requestedBranch = branch?.trim() || undefined;
@@ -495,10 +571,11 @@ export const inspectRepo = async ({
 		throw new HttpError(400, "Git branch name is too long");
 	}
 	const key = normalizeSshKey(sshKey) || null;
+	const gitToken = normalizeGitToken(token) || null;
 	const scratch = await mkdtemp(path.join(tmpdir(), "dockyard-inspect-"));
 	const directory = path.join(scratch, "repo");
 	try {
-		await cloneRepo(repoUrl, requestedBranch, directory, key, 60_000);
+		await cloneRepo(repoUrl, requestedBranch, directory, key, 60_000, gitToken);
 		const runtimes: Record<Runtime, StartupDetection> = {
 			python: await detectStartup(directory, "python"),
 			go: await detectStartup(directory, "go"),
@@ -548,6 +625,8 @@ export type PreparedSource = {
 	branch: string | null;
 	entrypoint: string | null;
 	startCommand: string | null;
+	cleanUrl?: string;
+	effectiveToken?: string | null;
 };
 
 export const prepareSource = async (
@@ -562,17 +641,21 @@ export const prepareSource = async (
 	await rm(directory, { recursive: true, force: true });
 
 	if (source.type === "git") {
-		const url = assertGitUrl(source.url);
+		const rawUrl = assertGitUrl(source.url);
+		const { cleanUrl, embeddedToken } = extractGitCredentialsFromUrl(rawUrl);
 		const branch = source.branch?.trim() || undefined;
 		if (branch && branch.length > 120) {
 			throw new HttpError(400, "Git branch name is too long");
 		}
 		const sshKey = normalizeSshKey(source.sshKey) || null;
-		await cloneRepo(url, branch, directory, sshKey);
+		const gitToken = normalizeGitToken(source.token) || embeddedToken || null;
+		await cloneRepo(cleanUrl, branch, directory, sshKey, 180_000, gitToken);
 		await chmod(directory, 0o700).catch(() => {});
 		const detection = await detectStartup(directory, runtime);
 		return {
 			branch: (await readBranch(directory)) ?? branch ?? null,
+			cleanUrl,
+			effectiveToken: gitToken,
 			...detection,
 		};
 	}

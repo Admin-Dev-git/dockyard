@@ -36,6 +36,7 @@ export async function ensureSchema(): Promise<void> {
 			git_url text,
 			git_branch text,
 			git_ssh_key text,
+			git_token text,
 			env text not null default '',
 			restart_policy text not null default 'on-failure',
 			restart_count integer not null default 0,
@@ -50,6 +51,7 @@ export async function ensureSchema(): Promise<void> {
 	`;
 	await sql`alter table bots add column if not exists start_command text`;
 	await sql`alter table bots add column if not exists git_ssh_key text`;
+	await sql`alter table bots add column if not exists git_token text`;
 	await sql`alter table bots add column if not exists restart_policy text not null default 'on-failure'`;
 	await sql`alter table bots add column if not exists restart_count integer not null default 0`;
 	await sql`
@@ -62,22 +64,27 @@ export async function ensureSchema(): Promise<void> {
 		where status in ('running', 'starting')
 	`;
 
-	// Migrate any legacy plaintext env or SSH key rows to AES-256-GCM encrypted storage.
+	// Migrate any legacy plaintext env, SSH key, or git token rows to AES-256-GCM encrypted storage.
 	const rows = await sql<
-		{ id: string; env: string; git_ssh_key: string | null }[]
-	>`select id, env, git_ssh_key from bots`;
+		{ id: string; env: string; git_ssh_key: string | null; git_token: string | null }[]
+	>`select id, env, git_ssh_key, git_token from bots`;
 	for (const row of rows) {
 		const needsEnv = Boolean(row.env) && !isEncrypted(row.env);
 		const needsKey = Boolean(row.git_ssh_key) && !isEncrypted(row.git_ssh_key);
-		if (!needsEnv && !needsKey) continue;
+		const needsToken = Boolean(row.git_token) && !isEncrypted(row.git_token);
+		if (!needsEnv && !needsKey && !needsToken) continue;
 		const nextEnv = needsEnv ? encryptSecret(row.env) : row.env;
 		const nextKey =
 			needsKey && row.git_ssh_key
 				? encryptSecret(row.git_ssh_key)
 				: row.git_ssh_key;
+		const nextToken =
+			needsToken && row.git_token
+				? encryptSecret(row.git_token)
+				: row.git_token;
 		await sql`
 			update bots
-			set env = ${nextEnv}, git_ssh_key = ${nextKey}, updated_at = now()
+			set env = ${nextEnv}, git_ssh_key = ${nextKey}, git_token = ${nextToken}, updated_at = now()
 			where id = ${row.id}
 		`;
 	}
@@ -167,8 +174,8 @@ export async function getDatabaseHealth(): Promise<DatabaseHealth> {
 
 		const botRows = info?.has_bots_table
 			? await sql<
-					{ status: string; env: string; git_ssh_key: string | null }[]
-				>`select status, env, git_ssh_key from bots`
+					{ status: string; env: string; git_ssh_key: string | null; git_token: string | null }[]
+				>`select status, env, git_ssh_key, git_token from bots`
 			: [];
 
 		const services = {
@@ -188,7 +195,8 @@ export async function getDatabaseHealth(): Promise<DatabaseHealth> {
 
 			const envEncrypted = !row.env || isEncrypted(row.env);
 			const keyEncrypted = !row.git_ssh_key || isEncrypted(row.git_ssh_key);
-			if (envEncrypted && keyEncrypted) services.encryptedRows += 1;
+			const tokenEncrypted = !row.git_token || isEncrypted(row.git_token);
+			if (envEncrypted && keyEncrypted && tokenEncrypted) services.encryptedRows += 1;
 		}
 
 		const shortVersion =

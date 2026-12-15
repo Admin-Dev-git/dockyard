@@ -26,6 +26,7 @@ export type Bot = {
 	gitUrl: string | null;
 	gitBranch: string | null;
 	hasSshKey: boolean;
+	hasGitToken: boolean;
 	variables: MaskedEnvVar[];
 	variableCount: number;
 	encrypted: boolean;
@@ -82,7 +83,7 @@ export type LogsPage = {
 };
 
 export type BotSource =
-	| { type: "git"; url: string; branch?: string; sshKey?: string }
+	| { type: "git"; url: string; branch?: string; sshKey?: string; token?: string }
 	| {
 			type: "files";
 			files: { path: string; content: string; encoding?: "utf8" | "base64" }[];
@@ -149,6 +150,7 @@ export type InspectGitInput = {
 	url: string;
 	branch?: string;
 	sshKey?: string;
+	token?: string;
 };
 
 export type UpgradeAllResult = {

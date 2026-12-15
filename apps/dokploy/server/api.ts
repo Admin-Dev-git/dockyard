@@ -36,6 +36,7 @@ import {
 } from "./bots/secrets";
 import {
 	inspectRepo,
+	normalizeGitToken,
 	normalizeSshKey,
 	prepareSource,
 } from "./bots/source";
@@ -209,6 +210,7 @@ const parseCreateInput = (body: unknown) => {
 				url: String(source.url ?? "").trim(),
 				branch: source.branch ? String(source.branch).trim() : undefined,
 				sshKey: source.sshKey ? String(source.sshKey) : undefined,
+				token: source.token ? String(source.token) : undefined,
 			} satisfies SourceInput,
 		};
 	}
@@ -362,6 +364,7 @@ const route = async (
 				url: String(body.url ?? "").trim(),
 				branch: body.branch ? String(body.branch) : undefined,
 				sshKey: body.sshKey ? String(body.sshKey) : undefined,
+				token: body.token ? String(body.token) : undefined,
 			}),
 		);
 	}
@@ -387,6 +390,11 @@ const route = async (
 						input.source.type === "git"
 							? normalizeSshKey(input.source.sshKey) || null
 							: null;
+					const gitToken =
+						input.source.type === "git"
+							? (prepared.effectiveToken ??
+								(normalizeGitToken(input.source.token) || null))
+							: null;
 					return await store.insertBot({
 						id,
 						name: input.name,
@@ -394,12 +402,16 @@ const route = async (
 						sourceType: input.source.type,
 						entrypoint,
 						startCommand,
-						gitUrl: input.source.type === "git" ? input.source.url : null,
+						gitUrl:
+							input.source.type === "git"
+								? (prepared.cleanUrl ?? input.source.url)
+								: null,
 						gitBranch:
 							input.source.type === "git"
 								? (prepared.branch ?? input.source.branch ?? null)
 								: null,
 						gitSshKey: sshKey,
+						gitToken,
 						env: input.envText,
 						restartPolicy: input.restartPolicy,
 					});

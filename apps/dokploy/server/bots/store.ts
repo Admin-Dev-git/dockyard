@@ -44,20 +44,22 @@ export const insertBot = async (input: {
 	gitUrl: string | null;
 	gitBranch: string | null;
 	gitSshKey: string | null;
+	gitToken?: string | null;
 	env: string;
 	restartPolicy?: RestartPolicy;
 }): Promise<Bot> => {
 	const encryptedEnv = encryptSecret(input.env);
 	const encryptedKey = input.gitSshKey ? encryptSecret(input.gitSshKey) : null;
+	const encryptedToken = input.gitToken ? encryptSecret(input.gitToken) : null;
 	const policy = input.restartPolicy ?? "on-failure";
 	const [row] = await sql<BotRow[]>`
 		insert into bots (
 			id, name, runtime, source_type, entrypoint, start_command,
-			git_url, git_branch, git_ssh_key, env, restart_policy
+			git_url, git_branch, git_ssh_key, git_token, env, restart_policy
 		)
 		values (${input.id}, ${input.name}, ${input.runtime}, ${input.sourceType},
 			${input.entrypoint}, ${input.startCommand}, ${input.gitUrl},
-			${input.gitBranch}, ${encryptedKey}, ${encryptedEnv}, ${policy})
+			${input.gitBranch}, ${encryptedKey}, ${encryptedToken}, ${encryptedEnv}, ${policy})
 		returning *
 	`;
 	return toBot(row as BotRow);
@@ -83,11 +85,16 @@ export const updateBotStatus = async (id: string, patch: StatusPatch) => {
 	`;
 };
 
-export const getGitSshKey = async (id: string): Promise<string | null> => {
-	const [row] = await sql<{ git_ssh_key: string | null }[]>`
-		select git_ssh_key from bots where id = ${id}
-	`;
-	return row?.git_ssh_key ? decryptSecret(row.git_ssh_key) : null;
+export const getGitCredentials = async (
+	id: string,
+): Promise<{ sshKey: string | null; token: string | null }> => {
+	const [row] = await sql<
+		{ git_ssh_key: string | null; git_token: string | null }[]
+	>`select git_ssh_key, git_token from bots where id = ${id}`;
+	return {
+		sshKey: row?.git_ssh_key ? decryptSecret(row.git_ssh_key) : null,
+		token: row?.git_token ? decryptSecret(row.git_token) : null,
+	};
 };
 
 export const getBotEnvText = async (id: string): Promise<string> => {
@@ -99,13 +106,14 @@ export const getBotEnvText = async (id: string): Promise<string> => {
 
 export const getBotSecrets = async (
 	id: string,
-): Promise<{ envText: string; sshKey: string | null }> => {
+): Promise<{ envText: string; sshKey: string | null; gitToken: string | null }> => {
 	const [row] = await sql<
-		{ env: string; git_ssh_key: string | null }[]
-	>`select env, git_ssh_key from bots where id = ${id}`;
+		{ env: string; git_ssh_key: string | null; git_token: string | null }[]
+	>`select env, git_ssh_key, git_token from bots where id = ${id}`;
 	return {
 		envText: row?.env ? decryptSecret(row.env) : "",
 		sshKey: row?.git_ssh_key ? decryptSecret(row.git_ssh_key) : null,
+		gitToken: row?.git_token ? decryptSecret(row.git_token) : null,
 	};
 };
 

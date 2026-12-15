@@ -232,10 +232,10 @@ export const ServiceCard = ({
 							{bot.variableCount} encrypted var{bot.variableCount === 1 ? "" : "s"}
 						</span>
 					</span>
-					{bot.hasSshKey ? (
+					{bot.hasSshKey || bot.hasGitToken ? (
 						<span className="flex items-center gap-1 text-emerald-300/80">
 							<KeyRound className="size-3 shrink-0" />
-							<span>SSH</span>
+							<span>{bot.hasSshKey ? "SSH" : "Token"}</span>
 						</span>
 					) : null}
 				</div>

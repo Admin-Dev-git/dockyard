@@ -45,10 +45,44 @@ import {
 } from "./ui";
 
 type GitVisibility = "public" | "private";
+type PrivateAuthMethod = "token" | "ssh";
 
 const isSshGitUrl = (url: string) =>
 	/^(?:git\+)?ssh:\/\/[^\s]+$/i.test(url) ||
 	/^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$/.test(url);
+
+const stripBrowserTreePath = (raw: string) => {
+	const trimmed = raw.trim();
+	const match = trimmed.match(
+		/^(https?:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+?)\/tree\/([^/\s#?]+).*$/i,
+	);
+	if (match) {
+		return {
+			url: `${match[1]}.git`,
+			branch: decodeURIComponent(match[2] ?? ""),
+		};
+	}
+	return { url: trimmed, branch: null as string | null };
+};
+
+const extractEmbeddedTokenFromUrl = (raw: string) => {
+	if (!/^https?:\/\//i.test(raw.trim())) {
+		return { cleanUrl: raw.trim(), token: null as string | null };
+	}
+	try {
+		const parsed = new URL(raw.trim());
+		const embedded = parsed.password || parsed.username || "";
+		if (!embedded) return { cleanUrl: raw.trim(), token: null };
+		parsed.username = "";
+		parsed.password = "";
+		return {
+			cleanUrl: parsed.toString(),
+			token: decodeURIComponent(embedded),
+		};
+	} catch {
+		return { cleanUrl: raw.trim(), token: null };
+	}
+};
 
 const toHttpsGitUrl = (raw: string) => {
 	const url = raw.trim();
@@ -80,8 +114,14 @@ const toSshGitUrl = (raw: string) => {
 	return url;
 };
 
-const normalizeGitUrl = (raw: string, visibility: GitVisibility) =>
-	visibility === "public" ? toHttpsGitUrl(raw) : toSshGitUrl(raw);
+const normalizeGitUrl = (
+	raw: string,
+	visibility: GitVisibility,
+	privateMethod: PrivateAuthMethod,
+) =>
+	visibility === "private" && privateMethod === "ssh"
+		? toSshGitUrl(raw)
+		: toHttpsGitUrl(raw);
 
 const suggestNameFromUrl = (raw: string) => {
 	const cleaned = raw.trim().replace(/\.git$/i, "").replace(/\/+$/, "");
@@ -166,9 +206,14 @@ export const NewServicePage = ({
 	const [gitUrl, setGitUrl] = useState("");
 	const [gitBranch, setGitBranch] = useState("");
 	const [gitVisibility, setGitVisibility] = useState<GitVisibility>("public");
+	const [privateMethod, setPrivateMethod] =
+		useState<PrivateAuthMethod>("token");
+	const [gitToken, setGitToken] = useState("");
+	const [showGitToken, setShowGitToken] = useState(false);
 	const [sshPrivateKey, setSshPrivateKey] = useState("");
 	const [sshPublicKey, setSshPublicKey] = useState("");
 	const [sshFingerprint, setSshFingerprint] = useState("");
+	const [sshNeedsSetupConfirm, setSshNeedsSetupConfirm] = useState(false);
 	const [manualKey, setManualKey] = useState(false);
 	const [generatingKey, setGeneratingKey] = useState(false);
 	const [keyError, setKeyError] = useState<string | null>(null);
@@ -213,17 +258,24 @@ export const NewServicePage = ({
 			return;
 		}
 		const rawUrl = gitUrl.trim();
-		const url = normalizeGitUrl(rawUrl, gitVisibility);
-		const valid =
-			gitVisibility === "public"
-				? /^https:\/\/[^\s]+$/i.test(url)
-				: isSshGitUrl(url);
+		const url = normalizeGitUrl(rawUrl, gitVisibility, privateMethod);
+		const usingSsh = gitVisibility === "private" && privateMethod === "ssh";
+		const usingToken =
+			gitVisibility === "private" && privateMethod === "token";
+		const valid = usingSsh
+			? isSshGitUrl(url)
+			: /^https:\/\/[^\s]+$/i.test(url);
 		if (!rawUrl || !valid) {
 			lastRequestedUrl.current = "";
 			setInspectState({ status: "idle" });
 			return;
 		}
-		if (gitVisibility === "private" && !hasCompletePrivateKey(sshPrivateKey)) {
+		if (usingSsh && (!hasCompletePrivateKey(sshPrivateKey) || sshNeedsSetupConfirm)) {
+			lastRequestedUrl.current = url;
+			setInspectState({ status: "waiting" });
+			return;
+		}
+		if (usingToken && !gitToken.trim()) {
 			lastRequestedUrl.current = url;
 			setInspectState({ status: "waiting" });
 			return;
@@ -246,7 +298,8 @@ export const NewServicePage = ({
 							manualFields.current.branch && branchRef.current.trim()
 								? branchRef.current.trim()
 								: undefined,
-						sshKey: gitVisibility === "private" ? sshPrivateKey : undefined,
+						sshKey: usingSsh ? sshPrivateKey : undefined,
+						token: usingToken ? gitToken.trim() : undefined,
 					},
 					controller.signal,
 				)
@@ -278,7 +331,16 @@ export const NewServicePage = ({
 			controller.abort();
 			if (inspectAbort.current === controller) inspectAbort.current = null;
 		};
-	}, [sourceType, gitUrl, gitVisibility, sshPrivateKey, inspectRevision]);
+	}, [
+		sourceType,
+		gitUrl,
+		gitVisibility,
+		privateMethod,
+		gitToken,
+		sshPrivateKey,
+		sshNeedsSetupConfirm,
+		inspectRevision,
+	]);
 
 	useEffect(() => {
 		if (inspectState.status !== "ready") return;
@@ -311,29 +373,49 @@ export const NewServicePage = ({
 	};
 
 	const changeGitUrl = (value: string) => {
-		const next = normalizeGitUrl(value, gitVisibility);
+		const { url: withoutTree, branch: treeBranch } =
+			stripBrowserTreePath(value);
+		const { cleanUrl, token: embeddedToken } =
+			extractEmbeddedTokenFromUrl(withoutTree);
+		let nextVisibility = gitVisibility;
+		let nextMethod = privateMethod;
+
+		if (embeddedToken) {
+			nextVisibility = "private";
+			nextMethod = "token";
+			setGitVisibility("private");
+			setPrivateMethod("token");
+			setGitToken(embeddedToken);
+		} else if (isSshGitUrl(cleanUrl)) {
+			nextVisibility = "private";
+			nextMethod = "ssh";
+			setGitVisibility("private");
+			setPrivateMethod("ssh");
+		}
+
+		const next = normalizeGitUrl(cleanUrl, nextVisibility, nextMethod);
 		if (!nameManual.current) {
-			const suggested = suggestNameFromUrl(value);
+			const suggested = suggestNameFromUrl(cleanUrl);
 			if (suggested) setName(suggested);
 		}
 		if (next !== lastRequestedUrl.current) {
 			manualFields.current = {
-				branch: false,
+				branch: Boolean(treeBranch),
 				entrypoint: false,
 				startCommand: false,
 			};
-			branchRef.current = "";
-			setGitBranch("");
+			branchRef.current = treeBranch ?? "";
+			setGitBranch(treeBranch ?? "");
 			setEntrypoint("");
 			setStartCommand("");
 			clearInspection();
 		}
-		setGitUrl(value);
+		setGitUrl(embeddedToken ? cleanUrl : treeBranch ? cleanUrl : value);
 	};
 
 	const blurGitUrl = () => {
 		if (busy) return;
-		const normalized = normalizeGitUrl(gitUrl, gitVisibility);
+		const normalized = normalizeGitUrl(gitUrl, gitVisibility, privateMethod);
 		if (normalized !== gitUrl) {
 			immediateInspect.current = true;
 			setGitUrl(normalized);
@@ -366,6 +448,7 @@ export const NewServicePage = ({
 
 	const retryInspection = () => {
 		if (!gitUrl.trim()) return;
+		setSshNeedsSetupConfirm(false);
 		immediateInspect.current = true;
 		setInspectRevision((current) => current + 1);
 	};
@@ -373,7 +456,15 @@ export const NewServicePage = ({
 	const changeVisibility = (value: GitVisibility) => {
 		setGitVisibility(value);
 		setKeyError(null);
-		setGitUrl((current) => normalizeGitUrl(current, value));
+		setGitUrl((current) => normalizeGitUrl(current, value, privateMethod));
+		immediateInspect.current = true;
+		setInspectRevision((current) => current + 1);
+	};
+
+	const changePrivateMethod = (method: PrivateAuthMethod) => {
+		setPrivateMethod(method);
+		setKeyError(null);
+		setGitUrl((current) => normalizeGitUrl(current, gitVisibility, method));
 		immediateInspect.current = true;
 		setInspectRevision((current) => current + 1);
 	};
@@ -384,7 +475,7 @@ export const NewServicePage = ({
 		setKeyError(null);
 		try {
 			const pair = await api.generateSshKey();
-			immediateInspect.current = true;
+			setSshNeedsSetupConfirm(true);
 			setSshPrivateKey(pair.privateKey);
 			setSshPublicKey(pair.publicKey);
 			setSshFingerprint(pair.fingerprint);
@@ -403,6 +494,7 @@ export const NewServicePage = ({
 	const useManualKey = (next: boolean) => {
 		setManualKey(next);
 		setKeyError(null);
+		setSshNeedsSetupConfirm(false);
 		setSshPrivateKey("");
 		setSshPublicKey("");
 		setSshFingerprint("");
@@ -410,6 +502,7 @@ export const NewServicePage = ({
 
 	const editPrivateKey = (value: string) => {
 		immediateInspect.current = true;
+		setSshNeedsSetupConfirm(false);
 		setSshPrivateKey(value);
 		setSshPublicKey("");
 		setSshFingerprint("");
@@ -543,18 +636,32 @@ export const NewServicePage = ({
 				setError("Enter the git repository URL.");
 				return;
 			}
-			gitUrlForSubmit = normalizeGitUrl(gitUrlForSubmit, gitVisibility);
-			if (gitVisibility === "public") {
+			gitUrlForSubmit = normalizeGitUrl(
+				gitUrlForSubmit,
+				gitVisibility,
+				privateMethod,
+			);
+			const usingSsh = gitVisibility === "private" && privateMethod === "ssh";
+			const usingToken =
+				gitVisibility === "private" && privateMethod === "token";
+
+			if (!usingSsh) {
 				if (!/^https:\/\/[^\s]+$/i.test(gitUrlForSubmit)) {
 					setError(
-						"Public repositories need an https:// URL, for example https://github.com/you/bot.git",
+						"HTTPS repositories need an https:// URL, for example https://github.com/you/bot.git",
+					);
+					return;
+				}
+				if (usingToken && !gitToken.trim()) {
+					setError(
+						"Enter a Personal Access Token (PAT) for this private repository, or switch to SSH Deploy Key.",
 					);
 					return;
 				}
 			} else {
 				if (!isSshGitUrl(gitUrlForSubmit)) {
 					setError(
-						"Private repositories need an SSH URL, for example git@github.com:you/bot.git",
+						"SSH repositories need an SSH URL, for example git@github.com:you/bot.git",
 					);
 					return;
 				}
@@ -595,8 +702,12 @@ export const NewServicePage = ({
 							url: gitUrlForSubmit,
 							branch: gitBranch.trim() || undefined,
 							sshKey:
-								gitVisibility === "private"
+								gitVisibility === "private" && privateMethod === "ssh"
 									? sshPrivateKey.trim() || undefined
+									: undefined,
+							token:
+								gitVisibility === "private" && privateMethod === "token"
+									? gitToken.trim() || undefined
 									: undefined,
 						};
 
@@ -745,18 +856,43 @@ export const NewServicePage = ({
 											options={[
 												{
 													value: "public",
-													label: "Public HTTPS",
+													label: "Public",
 													icon: <Globe2 className="size-3" />,
 												},
 												{
 													value: "private",
-													label: "Private SSH",
+													label: "Private Repo",
 													icon: <Lock className="size-3" />,
 												},
 											]}
-											className="w-full max-w-[300px]"
+											className="w-full max-w-[260px]"
 										/>
 									</div>
+
+									{gitVisibility === "private" ? (
+										<div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.07] bg-[#090a0f] px-3 py-2.5">
+											<span className="text-[11px] font-medium text-zinc-400">
+												Private authentication
+											</span>
+											<Segmented
+												value={privateMethod}
+												onChange={changePrivateMethod}
+												options={[
+													{
+														value: "token",
+														label: "Access Token (HTTPS)",
+														icon: <KeyRound className="size-3" />,
+													},
+													{
+														value: "ssh",
+														label: "SSH Deploy Key",
+														icon: <Lock className="size-3" />,
+													},
+												]}
+												className="w-full max-w-[340px]"
+											/>
+										</div>
+									) : null}
 
 									<div className="grid gap-3 sm:grid-cols-[2fr_1fr]">
 										<Field
@@ -764,14 +900,17 @@ export const NewServicePage = ({
 											hint={
 												gitVisibility === "public"
 													? "Public repository — clones via https://"
-													: "Private repository — uses encrypted SSH deploy key"
+													: privateMethod === "token"
+														? "Private HTTPS URL — e.g. https://github.com/you/private-bot.git"
+														: "Private SSH URL — e.g. git@github.com:you/private-bot.git"
 											}
 										>
 											<Input
 												placeholder={
-													gitVisibility === "public"
-														? "https://github.com/you/bot.git"
-														: "git@github.com:you/bot.git"
+													gitVisibility === "private" &&
+													privateMethod === "ssh"
+														? "git@github.com:you/bot.git"
+														: "https://github.com/you/bot.git"
 												}
 												value={gitUrl}
 												onChange={(event) => changeGitUrl(event.target.value)}
@@ -799,6 +938,37 @@ export const NewServicePage = ({
 											/>
 										</Field>
 									</div>
+
+									{gitVisibility === "private" && privateMethod === "token" ? (
+										<Field
+											label="Personal Access Token (PAT)"
+											hint="Encrypted with AES-256-GCM; injected only during clone/upgrade and never stored in git config or logs"
+										>
+											<div className="relative">
+												<Input
+													type={showGitToken ? "text" : "password"}
+													placeholder="ghp_... / github_pat_... / glpat-..."
+													value={gitToken}
+													onChange={(event) => setGitToken(event.target.value)}
+													spellCheck={false}
+													autoComplete="new-password"
+													className="pr-9 font-mono text-xs"
+												/>
+												<button
+													type="button"
+													aria-label={showGitToken ? "Hide token" : "Show token"}
+													onClick={() => setShowGitToken((v) => !v)}
+													className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+												>
+													{showGitToken ? (
+														<EyeOff className="size-3.5" />
+													) : (
+														<Eye className="size-3.5" />
+													)}
+												</button>
+											</div>
+										</Field>
+									) : null}
 
 									{inspectState.status !== "idle" ? (
 										<div
@@ -852,10 +1022,25 @@ export const NewServicePage = ({
 														</p>
 													</>
 												) : inspectState.status === "waiting" ? (
-													<p className="text-[11.5px] text-amber-200">
-														Add or generate an SSH deploy key below to inspect
-														this private repository.
-													</p>
+													<div className="flex flex-wrap items-center justify-between gap-2">
+														<p className="text-[11.5px] text-amber-200">
+															{privateMethod === "token"
+																? "Enter your Personal Access Token above to scan and import this private repository."
+																: sshNeedsSetupConfirm && sshPublicKey
+																	? "Deploy key ready — add the public key to GitHub Deploy Keys, then verify."
+																	: "Add or generate an SSH deploy key below to inspect this private repository."}
+														</p>
+														{privateMethod === "ssh" &&
+														hasCompletePrivateKey(sshPrivateKey) ? (
+															<Button
+																size="sm"
+																variant="secondary"
+																onClick={retryInspection}
+															>
+																<RefreshCw className="size-3" /> Verify & Scan
+															</Button>
+														) : null}
+													</div>
 												) : (
 													<p className="text-[11.5px] break-words text-rose-200">
 														{inspectState.message}
@@ -876,7 +1061,7 @@ export const NewServicePage = ({
 										</div>
 									) : null}
 
-									{gitVisibility === "private" ? (
+									{gitVisibility === "private" && privateMethod === "ssh" ? (
 										<SshKeyPanel
 											generating={generatingKey}
 											error={keyError}
@@ -1315,7 +1500,9 @@ export const NewServicePage = ({
 								<dd className="text-zinc-300">
 									{sourceType === "git"
 										? gitVisibility === "private"
-											? "Private Git (SSH)"
+											? privateMethod === "ssh"
+												? "Private Git (SSH)"
+												: "Private Git (Token)"
 											: "Public Git"
 										: `${files.length} file${files.length === 1 ? "" : "s"}`}
 								</dd>
@@ -1340,6 +1527,12 @@ export const NewServicePage = ({
 							Secrets are injected into memory only, masked in logs, and
 							zero-shredded from disk if you delete this service.
 						</div>
+
+						{error ? (
+							<div className="mt-4">
+								<ErrorNote>{error}</ErrorNote>
+							</div>
+						) : null}
 
 						<Button
 							type="submit"

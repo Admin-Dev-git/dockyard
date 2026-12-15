@@ -29,6 +29,7 @@ export type BotRow = {
 	git_url: string | null;
 	git_branch: string | null;
 	git_ssh_key: string | null;
+	git_token: string | null;
 	env: string;
 	restart_policy: RestartPolicy;
 	restart_count: number;
@@ -51,6 +52,7 @@ export type Bot = {
 	gitUrl: string | null;
 	gitBranch: string | null;
 	hasSshKey: boolean;
+	hasGitToken: boolean;
 	variables: MaskedEnvVar[];
 	variableCount: number;
 	encrypted: boolean;
@@ -92,6 +94,7 @@ export const toBot = (row: BotRow): Bot => {
 		gitUrl: row.git_url,
 		gitBranch: row.git_branch,
 		hasSshKey: Boolean(row.git_ssh_key),
+		hasGitToken: Boolean(row.git_token),
 		variables,
 		variableCount: variables.length,
 		encrypted: true,
@@ -112,7 +115,7 @@ export const toBot = (row: BotRow): Bot => {
 };
 
 export type SourceInput =
-	| { type: "git"; url: string; branch?: string; sshKey?: string }
+	| { type: "git"; url: string; branch?: string; sshKey?: string; token?: string }
 	| {
 			type: "files";
 			files: { path: string; content: string; encoding?: "utf8" | "base64" }[];

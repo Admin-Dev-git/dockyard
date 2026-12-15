@@ -26,7 +26,7 @@ export const upgradeBot = async (bot: Bot): Promise<Bot> => {
 		throw new HttpError(400, "Only Git services can be upgraded");
 	}
 	const url = assertGitUrl(bot.gitUrl);
-	const sshKey = await store.getGitSshKey(bot.id);
+	const { sshKey, token } = await store.getGitCredentials(bot.id);
 	const staging = path.join(botRoot(bot.id), `app.next-${Date.now()}`);
 	const backup = path.join(botRoot(bot.id), `app.previous-${Date.now()}`);
 	const current = botAppDir(bot.id);
@@ -37,7 +37,7 @@ export const upgradeBot = async (bot: Bot): Promise<Bot> => {
 	let stopped = false;
 	try {
 		await rm(staging, { recursive: true, force: true });
-		await cloneRepo(url, bot.gitBranch ?? undefined, staging, sshKey);
+		await cloneRepo(url, bot.gitBranch ?? undefined, staging, sshKey, 180_000, token);
 		const branch = await readBranch(staging);
 		const detection = await detectStartup(staging, bot.runtime);
 

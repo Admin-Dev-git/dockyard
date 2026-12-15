@@ -18,17 +18,28 @@ without Docker images, build pipelines or deployment manifests.
 
 ## Quick start
 
-Requirements: Docker with the Compose plugin.
+Requirements: Docker with the Compose plugin, and a PostgreSQL database you
+control. Dockyard does not bundle a database.
 
 ```bash
 git clone <your-repo-url> dockyard
 cd dockyard
+cp .env.example .env
+# edit .env: set POSTGRES_URL and DASHBOARD_PASSWORD
 ./scripts/install.sh
 ```
 
-The script creates `./.env` with a random dashboard password, builds the image,
-starts Postgres and Dockyard, and prints the login details. Open
-`http://localhost:3000`.
+The script builds the image, starts Dockyard against the database in
+`POSTGRES_URL` (or `DATABASE_URL`), and prints the login details. If `./.env`
+does not exist yet, it creates one and takes the connection string from the
+environment instead:
+
+```bash
+POSTGRES_URL=postgres://user:password@host:5432/dockyard ./scripts/install.sh
+```
+
+Open `http://localhost:3000`. The schema is created automatically on first
+start.
 
 To run with a prebuilt image instead:
 
@@ -43,7 +54,7 @@ Configuration lives in `.env` (see `.env.example`):
 | --- | --- | --- |
 | `DASHBOARD_USERNAME` | `admin` | Dashboard login name |
 | `DASHBOARD_PASSWORD` | — | Dashboard password (required) |
-| `POSTGRES_PASSWORD` | — | Password for the bundled Postgres |
+| `POSTGRES_URL` | — | PostgreSQL connection string (required; `DATABASE_URL` also works) |
 | `DOCKYARD_PORT` | `3000` | Host port for the dashboard |
 | `APP_NAME` / `APP_DESCRIPTION` | Dockyard / Self-hosted bot runner | Branding |
 | `BETTER_AUTH_SECRET` | derived | Session cookie signing key |

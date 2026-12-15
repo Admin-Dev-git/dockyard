@@ -1,30 +1,12 @@
 name: dockyard
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: dockyard
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: dockyard
-    volumes:
-      - dockyard-postgres:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U dockyard -d dockyard"]
-      interval: 5s
-      timeout: 5s
-      retries: 30
-
   dockyard:
     image: ${DOCKYARD_IMAGE:-dockyard:local}
     build:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
-    depends_on:
-      postgres:
-        condition: service_healthy
     environment:
       NODE_ENV: production
       PORT: 3000
@@ -34,7 +16,9 @@ services:
       DASHBOARD_USERNAME: ${DASHBOARD_USERNAME:-admin}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?set DASHBOARD_PASSWORD in .env}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-}
-      POSTGRES_URL: postgres://dockyard:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/dockyard
+      # PostgreSQL is external: set POSTGRES_URL (or DATABASE_URL) in .env.
+      POSTGRES_URL: ${POSTGRES_URL:-}
+      DATABASE_URL: ${DATABASE_URL:-}
       BOTS_DIR: /data/bots
     ports:
       - "${DOCKYARD_PORT:-3000}:3000"
@@ -42,5 +26,4 @@ services:
       - dockyard-data:/data
 
 volumes:
-  dockyard-postgres:
   dockyard-data:

@@ -83,7 +83,9 @@ export const toServerNode = (row: ServerRow): ServerNode => ({
 
 export const listServers = async (): Promise<ServerNode[]> => {
 	const rows = await sql<ServerRow[]>`
-		select * from servers order by created_at asc
+		select id, name, mode, url, token, token_hash, status, os_info, runtimes_json, resources_json, last_error, last_seen_at, created_at, updated_at
+		from servers
+		order by created_at asc
 	`;
 	const counts = await sql<{ server_id: string; count: string }[]>`
 		select server_id, count(*)::text as count
@@ -102,7 +104,9 @@ export const listServers = async (): Promise<ServerNode[]> => {
 
 export const getServer = async (id: string): Promise<ServerNode | null> => {
 	const [row] = await sql<ServerRow[]>`
-		select * from servers where id = ${id}
+		select id, name, mode, url, token, token_hash, status, os_info, runtimes_json, resources_json, last_error, last_seen_at, created_at, updated_at
+		from servers
+		where id = ${id}
 	`;
 	return row ? toServerNode(row) : null;
 };
@@ -135,7 +139,9 @@ export const findServerByToken = async (
 	if (!rawToken) return null;
 	const targetHash = hashToken(rawToken);
 	const rows = await sql<ServerRow[]>`
-		select * from servers where token_hash = ${targetHash}
+		select id, name, mode, url, token, token_hash, status, os_info, runtimes_json, resources_json, last_error, last_seen_at, created_at, updated_at
+		from servers
+		where token_hash = ${targetHash}
 	`;
 	for (const row of rows) {
 		try {
@@ -151,7 +157,9 @@ export const findServerByToken = async (
 	}
 	// Fallback scan for any rows created before token_hash existed
 	const legacyRows = await sql<ServerRow[]>`
-		select * from servers where token_hash is null
+		select id, name, mode, url, token, token_hash, status, os_info, runtimes_json, resources_json, last_error, last_seen_at, created_at, updated_at
+		from servers
+		where token_hash is null
 	`;
 	for (const row of legacyRows) {
 		try {

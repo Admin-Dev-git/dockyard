@@ -714,70 +714,77 @@ export const handleReverseExecStream = async (
 };
 
 export const syncRemoteServersOnce = async () => {
-	const [servers, allBots] = await Promise.all([
-		serverStore.listServers(),
-		store.listBots(),
-	]);
-	if (servers.length === 0) return;
+	try {
+		const [servers, allBots] = await Promise.all([
+			serverStore.listServers(),
+			store.listBots(),
+		]);
+		if (servers.length === 0) return;
 
-	const botsByServer = new Map<string, Bot[]>();
-	for (const bot of allBots) {
-		if (!bot.serverId) continue;
-		const list = botsByServer.get(bot.serverId) ?? [];
-		list.push(bot);
-		botsByServer.set(bot.serverId, list);
-	}
+		const botsByServer = new Map<string, Bot[]>();
+		for (const bot of allBots) {
+			if (!bot.serverId) continue;
+			const list = botsByServer.get(bot.serverId) ?? [];
+			list.push(bot);
+			botsByServer.set(bot.serverId, list);
+		}
 
-	await Promise.all(
-		servers.map(async (server) => {
-			if (server.mode === "outbound") {
-				const recent = lastReverseHeartbeat.get(server.id);
-				const online = Boolean(
-					heldPolls.has(server.id) || (recent && Date.now() - recent <= 45_000),
-				);
-				if (!online && server.status === "online") {
-					await serverStore
-						.updateServerHealth(server.id, {
-							status: "offline",
-							lastError: "Worker connection timed out",
-						})
-						.catch(() => {});
-				}
-				return;
-			}
-
-			const auth = await serverStore.getServerAuth(server.id);
-			if (!auth) return;
-			try {
-				const health = await probeRawAgent(auth.url, auth.token);
-				if (!health.online) {
-					await serverStore.updateServerHealth(server.id, {
-						status: "offline",
-						lastError: health.error,
-					});
+		await Promise.all(
+			servers.map(async (server) => {
+				if (server.mode === "outbound") {
+					const recent = lastReverseHeartbeat.get(server.id);
+					const online = Boolean(
+						heldPolls.has(server.id) || (recent && Date.now() - recent <= 45_000),
+					);
+					if (!online && server.status === "online") {
+						await serverStore
+							.updateServerHealth(server.id, {
+								status: "offline",
+								lastError: "Worker connection timed out",
+							})
+							.catch(() => {});
+					}
 					return;
 				}
-				await serverStore.updateServerHealth(server.id, {
-					status: "online",
-					osInfo: health.osInfo,
-					runtimes: health.runtimes,
-					resources: health.resources,
-					lastSeenAt: new Date(),
-					lastError: null,
-				});
 
-				const serverBots = botsByServer.get(server.id) ?? [];
-				if (serverBots.length === 0) return;
+				const auth = await serverStore.getServerAuth(server.id);
+				if (!auth) return;
+				try {
+					const health = await probeRawAgent(auth.url, auth.token);
+					if (!health.online) {
+						await serverStore.updateServerHealth(server.id, {
+							status: "offline",
+							lastError: health.error,
+						});
+						return;
+					}
+					await serverStore.updateServerHealth(server.id, {
+						status: "online",
+						osInfo: health.osInfo,
+						runtimes: health.runtimes,
+						resources: health.resources,
+						lastSeenAt: new Date(),
+						lastError: null,
+					});
 
-				const data = await agentJson<{
-					bots: Record<string, AgentBotSnapshot>;
-				}>(server.id, "/agent/bots");
-				await syncBotSnapshotsForServer(server.id, data.bots);
-			} catch {
-				// handled via updateServerHealth
-			}
-		}),
-	);
+					const serverBots = botsByServer.get(server.id) ?? [];
+					if (serverBots.length === 0) return;
+
+					const data = await agentJson<{
+						bots: Record<string, AgentBotSnapshot>;
+					}>(server.id, "/agent/bots");
+					await syncBotSnapshotsForServer(server.id, data.bots);
+				} catch {
+					// handled via updateServerHealth
+				}
+			}),
+		);
+	} catch (error) {
+		console.error(
+			"[dockyard] remote sync error:",
+			error instanceof Error ? error.message : "Unknown error",
+		);
+	}
 };
 
 export const startRemoteSyncLoop = () => {

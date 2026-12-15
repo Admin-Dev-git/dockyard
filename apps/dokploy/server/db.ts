@@ -4,6 +4,7 @@ import { env } from "./env";
 
 export const sql = postgres(env.postgresUrl, {
 	max: 5,
+	prepare: false,
 	onnotice: () => {},
 });
 

@@ -1,68 +1,66 @@
 # syntax=docker/dockerfile:1
-FROM node:24.22.1-bookworm-slim AS base
+
+FROM node:22-bookworm-slim AS build
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable && corepack prepare pnpm@10.34.9 --activate
 
-FROM base AS build
-WORKDIR /usr/src/app
-RUN apt-get update && apt-get install -y python3 make g++ git pkg-config libsecret-1-dev && rm -rf /var/lib/apt/lists/*
-
-COPY . .
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store pnpm install --frozen-lockfile
-
-ENV NODE_ENV=production
-RUN pnpm --filter=./apps/dokploy run build
-
-# Only the API server's externals are runtime dependencies; the UI and the SSR bundle are self-contained.
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
-    pnpm --filter=./apps/dokploy --prod deploy --legacy /prod/app
-
-# Optional peers pnpm auto-installs for better-auth/drizzle adapters Dokploy never loads (Next, Prisma, SQLite, PGlite...).
-RUN cd /prod/app/node_modules/.pnpm && rm -rf \
-    next@* @next+* prisma@* @prisma+* effect@* typescript@* @typescript+* \
-    @electric-sql+pglite@* better-sqlite3@* sharp@* @img+* rolldown@* @rolldown+* drizzle-kit@*
-
-FROM base AS dokploy
 WORKDIR /app
-ENV NODE_ENV=production
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY apps/dokploy/package.json apps/dokploy/package.json
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
-RUN apt-get update && apt-get install -y tini curl unzip zip apache2-utils iproute2 rsync git-lfs && git lfs install && rm -rf /var/lib/apt/lists/*
+COPY apps/dokploy ./apps/dokploy
+WORKDIR /app/apps/dokploy
+RUN pnpm run build
 
-# Dokploy drives the host's Docker through the mounted socket: the CLI and its plugins are enough, no engine.
-RUN install -m 0755 -d /etc/apt/keyrings \
-    && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list \
-    && apt-get update \
-    && apt-get install -y docker-ce-cli=5:28.5.2-1~debian.12~bookworm docker-buildx-plugin docker-compose-plugin \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl https://rclone.org/install.sh | bash
+FROM node:22-bookworm-slim AS runtime
+ENV NODE_ENV=production \
+    PORT=3000 \
+    HOST=0.0.0.0 \
+    BOTS_DIR=/data/bots
 
-ARG NIXPACKS_VERSION=1.41.0
-RUN curl -sSL https://nixpacks.com/install.sh -o install.sh \
-    && chmod +x install.sh \
-    && ./install.sh \
-    && rm install.sh \
-    && pnpm install -g tsx
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        git \
+        openssh-client \
+        python3 \
+        python3-pip \
+        python3-venv \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
 
-ARG RAILPACK_VERSION=0.15.4
-RUN curl -sSL https://railpack.com/install.sh | bash
+# Official Go toolchain: Debian's golang-go is too old for many go.mod files.
+ARG GO_VERSION=1.27.5
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+        amd64) goarch=amd64 ;; \
+        arm64) goarch=arm64 ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${goarch}.tar.gz" -o /tmp/go.tar.gz; \
+    tar -C /usr/local -xzf /tmp/go.tar.gz; \
+    rm /tmp/go.tar.gz; \
+    ln -s /usr/local/go/bin/go /usr/local/bin/go; \
+    ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 
-COPY --from=buildpacksio/pack:0.40.11 /usr/local/bin/pack /usr/local/bin/pack
+ENV PATH="/usr/local/go/bin:${PATH}"
 
-COPY --from=build /prod/app/node_modules ./node_modules
-COPY --from=build /prod/app/package.json ./package.json
-COPY --from=build /usr/src/app/apps/dokploy/dist ./dist
-COPY --from=build /usr/src/app/apps/dokploy/dist-server ./dist-server
-COPY --from=build /usr/src/app/apps/dokploy/drizzle ./drizzle
-COPY apps/dokploy/.env.production.example ./.env
+WORKDIR /app
+COPY --from=build /app/apps/dokploy/dist ./dist
+COPY --from=build /app/apps/dokploy/dist-server ./dist-server
+COPY --from=build /app/apps/dokploy/package.json ./package.json
 
+RUN mkdir -p /data/bots
+VOLUME ["/data"]
 EXPOSE 3000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=5 \
-  CMD curl -fs http://localhost:3000/api/trpc/settings.health || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 \
+    CMD node -e "fetch('http://127.0.0.1:3000/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
-# tini reaps HEALTHCHECK child processes that Node (as PID 1) leaves defunct.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-
-CMD ["sh", "-c", "node -r dotenv/config dist-server/wait-for-postgres.mjs && node -r dotenv/config dist-server/migration.mjs && exec node dist-server/server.mjs"]
+CMD ["node", "dist-server/server.mjs"]

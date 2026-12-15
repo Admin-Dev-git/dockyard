@@ -1,161 +1,138 @@
 # Dockyard
 
-A self-hosted Docker image runner with a Railway-style dashboard, forked from
-[Dokploy](https://github.com/Dokploy/dokploy) (Apache-2.0) and customized to run
-bots on your own nodes.
+A small, self-hosted bot runner. Upload or clone a bot, press start, and watch
+its output. Bots run as native processes on the host — Python, Go and Node.js —
+without Docker images, build pipelines or deployment manifests.
 
-What this fork adds on top of Dokploy:
+## What it does
 
-- **A port you control.** The dashboard port comes from `DASHBOARD_PORT` in
-  `.env`, not from editing compose files.
-- **A "Bots" screen.** Paste a Docker image and a name, add env vars, hit
-  deploy. The bot lands in a `Bots` project and starts immediately.
-- **Env-driven branding.** `APP_NAME` / `APP_DESCRIPTION` set the page title and
-  login text without a license.
-- **Credentials in .env.** `DASHBOARD_USERNAME` / `DASHBOARD_PASSWORD` are the
-  dashboard login; the database comes from one full `POSTGRES_URL`.
-- **One-command install** that prepares Swarm, the shared overlay network and a
-  random dashboard password (`scripts/install.sh`).
+- **One login**: a single admin account guards the dashboard.
+- **Upload or git**: drag in a few source files or point Dockyard at a public
+  repository (`https://` or `git@host:owner/repo`).
+- **Start, stop, restart**: each bot is a supervised child process with a live
+  log stream.
+- **Survives restarts**: bots whose desired state is "running" are started again
+  when Dockyard boots; crashed bots show their exit code and last error.
+- **No Docker socket**: the server never talks to a container engine, so it needs
+  no host privileges beyond writing to its data directory.
 
-Everything else (projects, deployments, logs, domains, databases, API) is
-upstream Dokploy.
+## Quick start
 
-## Requirements
-
-- Linux node with Docker Engine + Compose plugin
-- 2 vCPU, 2 GB RAM, ~10 GB disk
-- Ports: the dashboard port (default 3000) and, if you use domains, 80/443
-
-## Install
+Requirements: Docker with the Compose plugin.
 
 ```bash
-git clone <this-repo> dockyard
+git clone <your-repo-url> dockyard
 cd dockyard
-sudo ./scripts/install.sh
+./scripts/install.sh
 ```
 
-The script creates `.env` with a random dashboard password (printed once),
-initializes Docker Swarm if needed, creates the `dokploy-network` overlay, and
-builds + starts the stack.
+The script creates `./.env` with a random dashboard password, builds the image,
+starts Postgres and Dockyard, and prints the login details. Open
+`http://localhost:3000`.
 
-Open `http://<node-ip>:3000` and sign in with the `DASHBOARD_USERNAME` and
-`DASHBOARD_PASSWORD` from `.env` (default username `admin`). No sign-up step is
-needed. Then finish the server setup when prompted (Dokploy installs/starts
-Traefik from the dashboard when you add domains).
-
-Logs and lifecycle:
+To run with a prebuilt image instead:
 
 ```bash
-sudo docker compose logs -f dokploy
-sudo docker compose down          # stop
-sudo ./scripts/install.sh         # update / rebuild
+docker compose pull   # if DOCKYARD_IMAGE is set
+./scripts/install.sh --no-build
 ```
 
-## Change the login
+Configuration lives in `.env` (see `.env.example`):
 
-```env
-DASHBOARD_USERNAME=admin
-DASHBOARD_PASSWORD=another-long-password
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DASHBOARD_USERNAME` | `admin` | Dashboard login name |
+| `DASHBOARD_PASSWORD` | — | Dashboard password (required) |
+| `POSTGRES_PASSWORD` | — | Password for the bundled Postgres |
+| `DOCKYARD_PORT` | `3000` | Host port for the dashboard |
+| `APP_NAME` / `APP_DESCRIPTION` | Dockyard / Self-hosted bot runner | Branding |
+| `BETTER_AUTH_SECRET` | derived | Session cookie signing key |
+| `DOCKYARD_IMAGE` | `dockyard:local` | Prebuilt image to use |
+
+## How bots run
+
+Each bot gets a directory under `BOTS_DIR`:
+
+```
+<bots-dir>/<bot-id>/
+├── app/          # uploaded files or a shallow git clone
+├── bot.log       # stdout/stderr (rotated at 8 MB)
+└── .venv/        # created for Python bots with requirements.txt
 ```
 
-Restart the app (`sudo docker compose up -d`) and the account is created or its
-password updated. The username can be a plain name or an email; plain names are
-stored as `<name>@dockyard.local`. Sign in from the dashboard form with either
-form.
+Runtime preparation on start:
 
-## Dashboard URL and "Invalid origin"
+- **Python** — reads `main.py` (or your entrypoint). If `requirements.txt`
+  exists, creates a virtual environment and installs it once.
+- **Go** — with a `go.mod`, builds `.dockyard-bot` with `go build` and runs the
+  binary; otherwise runs `go run <entrypoint>`.
+- **Node.js** — runs the entrypoint with the host Node binary. If
+  `package.json` exists, installs production dependencies once.
 
-Sign-in requests are only accepted from the host the dashboard was reached at
-(http or https), so `http://<node-ip>:<port>`, a forwarded local port and an
-HTTPS proxy over the same host all work without configuration. If the URL in the
-browser differs from the host the app receives (a domain in front of a proxy,
-for example), set it in `.env` and restart:
+The bundled Docker image ships Python 3.11, Go 1.27 and Node 22. Point
+`PYTHON_BIN`, `GO_BIN` or `NODE_BIN` at other toolchains when running the server
+outside the image.
 
-```env
-DASHBOARD_URL=https://bots.example.com
-```
+Uploads are limited to 200 files, 5 MB per file and 10 MB in total (text files).
+Bot environment variables are set one `KEY=value` per line. The child process
+also receives a small allowlist of host variables (`PATH`, `LANG`, `TZ`, …), so
+`DASHBOARD_PASSWORD` and other secrets are never exposed to bots.
 
-That URL is also used as the canonical auth base URL, which SSO callbacks need.
-
-## Database
-
-`.env` takes one full Postgres URL:
-
-```env
-POSTGRES_URL=postgres://user:password@db-host:5432/dockyard
-```
-
-By default it points at the bundled `dokploy-postgres` container. To use your
-own Postgres, point `POSTGRES_URL` at it — and keep that URL stable, because the
-session/encryption secret is derived from it unless you pin `BETTER_AUTH_SECRET`.
-
-The bundled Postgres is optional: the `dokploy-postgres` service sits in the
-`bundled-postgres` Compose profile, and `install.sh` only enables that profile
-when `POSTGRES_URL` points at `dokploy-postgres`. With an external database the
-container is never started, and re-running `install.sh` removes the container
-and frees its volume if it was running before:
+## Local development
 
 ```bash
-sudo ./scripts/install.sh --no-build
+pnpm install
+
+# a throwaway Postgres
+docker run --rm -d --name dockyard-pg \
+  -e POSTGRES_USER=dockyard -e POSTGRES_PASSWORD=dockyard \
+  -e POSTGRES_DB=dockyard -p 5432:5432 postgres:16-alpine
+
+cp .env.example .env
+# set POSTGRES_URL=postgres://dockyard:dockyard@localhost:5432/dockyard
+
+pnpm dev
 ```
 
-A database far from the node adds its latency to every query — around 130 ms of
-round-trip time per query is what makes the dashboard feel slow. Keep the
-database in the same region as the dashboard.
-
-## Change the dashboard port
-
-Edit `.env`:
-
-```env
-DASHBOARD_PORT=8080
-```
-
-Then `sudo docker compose up -d` (compose recreates the container with the new
-mapping). Only that port needs to be open in your firewall.
-
-## Run a bot
-
-1. Open **Bots** in the sidebar.
-2. Enter a name, the image (e.g. `ghcr.io/you/my-bot:latest`), and any
-   `KEY=VALUE` env vars.
-3. Optionally set a published/container port if the bot exposes HTTP.
-4. **Deploy bot**. It appears in the list with its live status; click it for
-   logs, redeploy, stop and settings.
-
-Private images: add registry credentials once under **Settings → Registry**, or
-use Dokploy's normal application flow with Docker provider credentials.
-
-Every bot is a normal application in the `Bots` project, so all upstream
-features (env editing, logs, metrics, redeploy, rollback) work on it.
-
-## Build without Compose (prebuilt image)
+The UI runs at `http://localhost:5173` (Vite) and proxies `/api` to the server on
+port 3000. Without a password configured, development falls back to
+`admin` / `admin`. Production builds refuse to start without
+`DASHBOARD_PASSWORD`.
 
 ```bash
-docker build -t dockyard:local .
+pnpm typecheck   # TypeScript
+pnpm build       # client (dist/client) + bundled server (dist-server/server.mjs)
+pnpm start       # run the production build
 ```
 
-To use a registry image on your nodes instead, set `DOCKYARD_IMAGE` in `.env`
-and run `sudo ./scripts/install.sh --no-build`.
+The server bundle is self-contained; the container image only needs Node plus
+the toolchains for the runtimes your bots use.
 
-The `Dockyard image` workflow (`.github/workflows/dockyard-image.yml`) builds
-this fork's `Dockerfile` and pushes it to the GitHub Container Registry on every
-push to `main`, on `v*` tags, and on manual dispatch. It publishes
-`ghcr.io/<owner>/<repo>:latest`, `:<version>` and `:sha-<commit>` (amd64), using
-the repository's `GITHUB_TOKEN` with layer caching — no extra secrets. On the
-node, pull it with:
+## API
 
-```bash
-sudo docker login ghcr.io -u <your-github-user>   # if the package is private
-# .env: DOCKYARD_IMAGE=ghcr.io/<owner>/<repo>:latest
-sudo ./scripts/install.sh --no-build
-```
+All endpoints are under `/api` and require the session cookie except `session`,
+`login`, `health` and `logout`.
 
-## Notes
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Liveness probe |
+| `GET` | `/session` | Current session and app metadata |
+| `POST` | `/login` / `/logout` | Sign in / out |
+| `GET` | `/runtimes` | Installed runtime versions |
+| `POST` | `/ssh/keypair` | Generate a deploy key pair for private repositories |
+| `GET` / `POST` | `/bots` | List or create a bot |
+| `GET` / `DELETE` | `/bots/:id` | Fetch or delete a bot |
+| `POST` | `/bots/:id/start` / `stop` / `restart` | Control a bot |
+| `GET` | `/bots/:id/logs?cursor=` | Incremental log output |
 
-- One instance manages one node's Docker daemon (mounted socket). Run one
-  instance per node.
-- Domains/TLS are handled by Dokploy's Traefik setup under **Settings → Web
-  Server**; ports 80/443 must be free.
-- Upstream licensing: Dokploy core is Apache-2.0, with a source-available
-  `/proprietary` folder. Keep upstream notices when redistributing.
+## Security
+
+Bots execute arbitrary code with the permissions of the Dockyard process. Run
+Dockyard on a machine (or container) you trust, use a strong
+`DASHBOARD_PASSWORD`, and publish it behind HTTPS — for example with a reverse
+proxy such as Caddy or Traefik. Bots only see an explicit environment allowlist,
+not Dockyard's own secrets.
+
+## License
+
+Apache License 2.0 — see [LICENSE.MD](LICENSE.MD).

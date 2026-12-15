@@ -28,6 +28,8 @@ coverage
 .next/
 out/
 dist
+dist-server
+.bots
 
 
 # Debug

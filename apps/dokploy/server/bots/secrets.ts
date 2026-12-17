@@ -173,20 +173,38 @@ export const buildMergedDotenv = (
 	);
 };
 
+const extraRuntimeSecrets = new Set<string>();
+
+export const registerRuntimeSecret = (raw: string) => {
+	if (!raw) return;
+	if (raw.length >= 4) extraRuntimeSecrets.add(raw);
+	try {
+		const parsed = new URL(raw);
+		if (parsed.password && parsed.password.length >= 3) {
+			extraRuntimeSecrets.add(parsed.password);
+			extraRuntimeSecrets.add(decodeURIComponent(parsed.password));
+		}
+	} catch {
+		// ignore unparseable URL
+	}
+};
+
 const hostSecrets = (() => {
 	const list = new Set<string>();
 	for (const candidate of [
 		env.password,
 		env.postgresUrl,
+		env.backupPostgresUrl,
 		env.secret,
 		env.encryptionKey,
 		env.agentToken,
 	]) {
 		if (candidate && candidate.length >= 4) list.add(candidate);
 	}
-	if (env.postgresUrl) {
+	for (const urlCandidate of [env.postgresUrl, env.backupPostgresUrl]) {
+		if (!urlCandidate) continue;
 		try {
-			const parsed = new URL(env.postgresUrl);
+			const parsed = new URL(urlCandidate);
 			if (parsed.password && parsed.password.length >= 3) {
 				list.add(parsed.password);
 				list.add(decodeURIComponent(parsed.password));
@@ -214,7 +232,7 @@ export const createRedactor = (options?: {
 	extraSecrets?: string[];
 }): SecretRedactor => {
 	const entries = options?.envText ? parseEnvEntries(options.envText) : [];
-	const exactSecrets = new Set<string>(hostSecrets);
+	const exactSecrets = new Set<string>([...hostSecrets, ...extraRuntimeSecrets]);
 	const keys = new Set<string>();
 
 	for (const entry of entries) {

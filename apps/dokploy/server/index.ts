@@ -2,7 +2,7 @@ import "./env";
 import http from "node:http";
 import { handleApi } from "./api";
 import { stopAllBots } from "./bots/runner";
-import { ensureSchema, sql, waitForDatabase } from "./db";
+import { ensureSchema, sql, startBackupSyncLoop, waitForDatabase } from "./db";
 import { env } from "./env";
 import { serveClient } from "./static";
 
@@ -24,15 +24,18 @@ const main = async () => {
 		return;
 	}
 
-	await waitForDatabase();
-	await ensureSchema();
+	let dbReady = false;
+	let stopSync: (() => void) | null = null;
+	let stopBackupSync: (() => void) | null = null;
+	let shuttingDown = false;
 
-	const { resumeBots, sweepOrphanedBotDirs } = await import("./bots/runner");
-	await sweepOrphanedBotDirs();
-	await resumeBots();
+	const initDatabase = async () => {
+		await waitForDatabase();
+		await ensureSchema();
+		dbReady = true;
+	};
 
-	const { startRemoteSyncLoop } = await import("./bots/remote");
-	const stopSync = startRemoteSyncLoop();
+	const dbReadyPromise = initDatabase();
 
 	const server = http.createServer(async (req, res) => {
 		for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
@@ -41,6 +44,21 @@ const main = async () => {
 		try {
 			const url = new URL(req.url ?? "/", "http://localhost");
 			if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+				if (!dbReady && url.pathname !== "/api/health") {
+					await Promise.race([
+						dbReadyPromise.catch(() => {}),
+						new Promise((resolve) => setTimeout(resolve, 15_000)),
+					]);
+					if (!dbReady) {
+						res.writeHead(503, { "content-type": "application/json" });
+						res.end(
+							JSON.stringify({
+								error: "Dockyard is still initializing, retry shortly",
+							}),
+						);
+						return;
+					}
+				}
 				await handleApi(req, res, url);
 				return;
 			}
@@ -60,8 +78,10 @@ const main = async () => {
 	});
 
 	const shutdown = async () => {
+		shuttingDown = true;
 		console.log("[dockyard] shutting down...");
-		stopSync();
+		stopSync?.();
+		stopBackupSync?.();
 		server.close();
 		await stopAllBots().catch(() => {});
 		await sql.end({ timeout: 5 }).catch(() => {});
@@ -70,6 +90,19 @@ const main = async () => {
 
 	process.on("SIGINT", () => void shutdown());
 	process.on("SIGTERM", () => void shutdown());
+
+	await dbReadyPromise;
+	if (shuttingDown) return;
+
+	const { resumeBots, sweepOrphanedBotDirs } = await import("./bots/runner");
+	await sweepOrphanedBotDirs();
+	void resumeBots().catch((error) => {
+		console.error("[dockyard] resume bots failed:", error);
+	});
+
+	const { startRemoteSyncLoop } = await import("./bots/remote");
+	stopSync = startRemoteSyncLoop();
+	stopBackupSync = startBackupSyncLoop();
 };
 
 main().catch((error) => {

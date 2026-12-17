@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config } from "dotenv";
+import { sanitizePostgresUrl } from "./postgres-url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appDir = path.resolve(here, "..");
@@ -49,10 +50,21 @@ const loadAgentFile = (): AgentConfigFile => {
 const agentFile = loadAgentFile();
 const production = process.env.NODE_ENV === "production";
 
-const postgresUrl =
+const postgresUrl = sanitizePostgresUrl(
 	process.env.POSTGRES_URL?.trim() ||
-	process.env.DATABASE_URL?.trim() ||
-	"";
+		process.env.DATABASE_URL?.trim() ||
+		"",
+);
+
+const backupPostgresUrl = sanitizePostgresUrl(
+	process.env.BACKUP_POSTGRES_URL?.trim() ||
+		process.env.BACKUP_DATABASE_URL?.trim() ||
+		process.env.POSTGRES_BACKUP_URL?.trim() ||
+		process.env.DATABASE_BACKUP_URL?.trim() ||
+		process.env.FALLBACK_POSTGRES_URL?.trim() ||
+		process.env.FALLBACK_DATABASE_URL?.trim() ||
+		"",
+);
 
 const panelUrl = (
 	readArg("--panel") ||
@@ -117,6 +129,7 @@ export const env = {
 	agentToken,
 	panelUrl,
 	postgresUrl,
+	backupPostgresUrl,
 	secret: process.env.BETTER_AUTH_SECRET?.trim() || "",
 	encryptionKey: process.env.DOCKYARD_ENCRYPTION_KEY?.trim() || "",
 	botsDir: path.resolve(

@@ -39,7 +39,15 @@ import {
 	stopAllRunningBots,
 	stopBot,
 } from "./bots/runner";
-import { getDatabaseHealth, pingDatabase } from "./db";
+import {
+	getDatabaseHealth,
+	pingDatabase,
+	removeBackupDatabase,
+	saveBackupDatabaseUrl,
+	switchDatabaseTarget,
+	syncBackupDatabase,
+	testTcpDatabaseConnection,
+} from "./db";
 import {
 	createRedactor,
 	envEntriesToRecord,
@@ -352,6 +360,70 @@ const route = async (
 		method === "GET"
 	) {
 		return sendJson(res, 200, await getDatabaseHealth());
+	}
+
+	if (
+		segments.length === 3 &&
+		segments[0] === "db" &&
+		segments[1] === "backup" &&
+		segments[2] === "test" &&
+		method === "POST"
+	) {
+		const body = asRecord(await readJson(req, 16 * 1024));
+		return sendJson(
+			res,
+			200,
+			await testTcpDatabaseConnection(String(body.url ?? "")),
+		);
+	}
+
+	if (segments.length === 2 && segments[0] === "db" && segments[1] === "backup") {
+		if (method === "POST") {
+			const body = asRecord(await readJson(req, 16 * 1024));
+			try {
+				return sendJson(
+					res,
+					200,
+					await saveBackupDatabaseUrl(String(body.url ?? "")),
+				);
+			} catch (error) {
+				throw new HttpError(
+					400,
+					error instanceof Error ? error.message : "Invalid backup database URL",
+				);
+			}
+		}
+		if (method === "DELETE") {
+			return sendJson(res, 200, await removeBackupDatabase());
+		}
+	}
+
+	if (
+		segments.length === 3 &&
+		segments[0] === "db" &&
+		segments[1] === "backup" &&
+		segments[2] === "sync" &&
+		method === "POST"
+	) {
+		return sendJson(res, 200, await syncBackupDatabase());
+	}
+
+	if (
+		segments.length === 2 &&
+		segments[0] === "db" &&
+		segments[1] === "failover" &&
+		method === "POST"
+	) {
+		const body = asRecord(await readJson(req, 4096));
+		const target = body.target === "main" ? "main" : "backup";
+		try {
+			return sendJson(res, 200, await switchDatabaseTarget(target));
+		} catch (error) {
+			throw new HttpError(
+				400,
+				error instanceof Error ? error.message : "Could not switch database",
+			);
+		}
 	}
 
 	if (segments.length === 2 && segments[0] === "runner" && method === "POST") {

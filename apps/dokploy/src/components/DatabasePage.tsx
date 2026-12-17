@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
 	Activity,
 	AlertTriangle,
+	ArrowLeftRight,
 	CheckCircle2,
 	Clock,
 	Database,
@@ -11,11 +12,12 @@ import {
 	RefreshCw,
 	Server,
 	ShieldCheck,
+	Trash2,
 } from "lucide-react";
 import { api, ApiError } from "../api";
-import type { DatabaseHealth } from "../types";
-import { cx, formatBytes } from "../format";
-import { Button } from "./ui";
+import type { DatabaseHealth, TcpDbTestResult } from "../types";
+import { cx, formatBytes, formatRelative } from "../format";
+import { Button, Input } from "./ui";
 
 type ProbeSample = {
 	at: string;
@@ -40,6 +42,13 @@ export const DatabasePage = ({ onBack }: { onBack: () => void }) => {
 	const [loading, setLoading] = useState(true);
 	const [autoRefresh, setAutoRefresh] = useState(true);
 	const [error, setError] = useState<string | null>(null);
+	const [backupUrl, setBackupUrl] = useState("");
+	const [testingTcp, setTestingTcp] = useState(false);
+	const [tcpResult, setTcpResult] = useState<TcpDbTestResult | null>(null);
+	const [savingBackup, setSavingBackup] = useState(false);
+	const [syncingBackup, setSyncingBackup] = useState(false);
+	const [switchingTarget, setSwitchingTarget] = useState(false);
+	const [backupNotice, setBackupNotice] = useState<string | null>(null);
 
 	const runProbe = useCallback(async () => {
 		setLoading(true);
@@ -77,6 +86,109 @@ export const DatabasePage = ({ onBack }: { onBack: () => void }) => {
 		}, 5000);
 		return () => clearInterval(timer);
 	}, [autoRefresh, runProbe]);
+
+	const testTcp = async () => {
+		if (!backupUrl.trim() || testingTcp) return;
+		setTestingTcp(true);
+		setTcpResult(null);
+		setBackupNotice(null);
+		setError(null);
+		try {
+			setTcpResult(await api.testBackupDb(backupUrl));
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError ? cause.message : "TCP test request failed",
+			);
+		} finally {
+			setTestingTcp(false);
+		}
+	};
+
+	const saveBackup = async () => {
+		if (!backupUrl.trim() || savingBackup) return;
+		setSavingBackup(true);
+		setError(null);
+		setBackupNotice(null);
+		try {
+			const updated = await api.saveBackupDb(backupUrl);
+			setHealth(updated);
+			setBackupUrl("");
+			setTcpResult(null);
+			setBackupNotice("Backup TCP database verified, encrypted, and synced.");
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError
+					? cause.message
+					: "Could not save backup database",
+			);
+		} finally {
+			setSavingBackup(false);
+		}
+	};
+
+	const removeBackup = async () => {
+		if (savingBackup) return;
+		setSavingBackup(true);
+		setError(null);
+		setBackupNotice(null);
+		try {
+			const updated = await api.removeBackupDb();
+			setHealth(updated);
+			setBackupNotice("Removed saved backup database configuration.");
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError
+					? cause.message
+					: "Could not remove backup database",
+			);
+		} finally {
+			setSavingBackup(false);
+		}
+	};
+
+	const syncNow = async () => {
+		if (syncingBackup) return;
+		setSyncingBackup(true);
+		setError(null);
+		setBackupNotice(null);
+		try {
+			const res = await api.syncBackupDb();
+			await runProbe();
+			if (res.synced) {
+				setBackupNotice("Backup database synced cleanly with Main DB.");
+			} else if (res.error) {
+				setError(res.error);
+			}
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError ? cause.message : "Backup sync failed",
+			);
+		} finally {
+			setSyncingBackup(false);
+		}
+	};
+
+	const switchTarget = async (target: "main" | "backup") => {
+		if (switchingTarget) return;
+		setSwitchingTarget(true);
+		setError(null);
+		setBackupNotice(null);
+		try {
+			const updated = await api.switchDbTarget(target);
+			setHealth(updated);
+			setBackupNotice(
+				target === "main"
+					? "Switched active database back to Main DB."
+					: "Switched active database to Backup DB.",
+			);
+		} catch (cause) {
+			setError(
+				cause instanceof ApiError ? cause.message : "Could not switch DB",
+			);
+		} finally {
+			setSwitchingTarget(false);
+		}
+	};
 
 	const latencies = samples
 		.map((s) => s.latencyMs)
@@ -198,6 +310,20 @@ export const DatabasePage = ({ onBack }: { onBack: () => void }) => {
 								{health?.databaseName ? (
 									<span className="rounded border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 font-mono text-[10.5px] text-zinc-300">
 										db: {health.databaseName}
+									</span>
+								) : null}
+								{health ? (
+									<span
+										className={cx(
+											"rounded-full border px-2 py-0.5 text-[10px] font-medium",
+											health.activeTarget === "backup"
+												? "border-amber-400/35 bg-amber-400/10 text-amber-200"
+												: "border-violet-400/30 bg-violet-500/10 text-violet-200",
+										)}
+									>
+										{health.activeTarget === "backup"
+											? "Backup Failover Active"
+											: "Main DB Active"}
 									</span>
 								) : null}
 							</div>
@@ -386,6 +512,195 @@ export const DatabasePage = ({ onBack }: { onBack: () => void }) => {
 					</dl>
 				</section>
 			</div>
+
+			{/* Backup Database & TCP Failover */}
+			<section className="mt-4 rounded-2xl border border-white/[0.08] bg-[#0d0e14] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+				<div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3.5">
+					<div>
+						<div className="flex flex-wrap items-center gap-2">
+							<h2 className="text-[13.5px] font-semibold text-white">
+								Backup Database Failover (TCP)
+							</h2>
+							{health?.backupConfigured ? (
+								<span
+									className={cx(
+										"inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium",
+										health.backupConnected
+											? "border-emerald-400/25 bg-emerald-400/10 text-emerald-300"
+											: "border-rose-400/25 bg-rose-500/10 text-rose-300",
+									)}
+								>
+									<span
+										className={cx(
+											"size-1.5 rounded-full",
+											health.backupConnected ? "bg-emerald-400" : "bg-rose-400",
+										)}
+									/>
+									{health.backupConnected ? "Backup Ready" : "Backup Offline"}
+								</span>
+							) : (
+								<span className="rounded-full border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 text-[10px] text-zinc-400">
+									Not Configured
+								</span>
+							)}
+						</div>
+						<p className="mt-1 text-[11.5px] text-zinc-500">
+							Supports any PostgreSQL TCP URL (auto-handles TLS &amp; strips
+							incompatible query parameters). Dockyard mirrors bots &amp;
+							secrets every 30s and fails over automatically if the main DB
+							stops responding.
+						</p>
+					</div>
+
+					{health?.backupConfigured ? (
+						<div className="flex flex-wrap items-center gap-2">
+							{health.activeTarget === "main" ? (
+								<Button
+									variant="secondary"
+									size="sm"
+									busy={syncingBackup}
+									onClick={() => void syncNow()}
+								>
+									{!syncingBackup ? <RefreshCw className="size-3.5" /> : null}
+									Sync Now
+								</Button>
+							) : null}
+							{health.activeTarget === "backup" && health.mainConnected ? (
+								<Button
+									variant="primary"
+									size="sm"
+									busy={switchingTarget}
+									onClick={() => void switchTarget("main")}
+								>
+									<ArrowLeftRight className="size-3.5" />
+									Switch Back to Main
+								</Button>
+							) : null}
+							{health.backupSource === "ui" ? (
+								<Button
+									variant="ghost"
+									size="sm"
+									disabled={savingBackup}
+									onClick={() => void removeBackup()}
+								>
+									<Trash2 className="size-3.5 text-rose-300" />
+									Remove
+								</Button>
+							) : null}
+						</div>
+					) : null}
+				</div>
+
+				{backupNotice ? (
+					<div className="mt-3 flex items-center gap-2 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.08] px-3.5 py-2 text-xs text-emerald-200">
+						<CheckCircle2 className="size-4 shrink-0 text-emerald-300" />
+						{backupNotice}
+					</div>
+				) : null}
+
+				{health?.lastFailoverReason ? (
+					<div className="mt-3 rounded-xl border border-amber-400/25 bg-amber-400/[0.07] px-3.5 py-2.5 text-xs text-amber-200">
+						<strong>Failover active:</strong> {health.lastFailoverReason}
+						{health.lastFailoverAt
+							? ` (${formatRelative(health.lastFailoverAt)})`
+							: ""}
+					</div>
+				) : null}
+
+				<div className="mt-3.5 grid gap-3 sm:grid-cols-2">
+					<div className="rounded-xl border border-white/[0.06] bg-[#090a0f] p-3">
+						<div className="flex items-center justify-between text-[11px]">
+							<span className="font-medium text-zinc-300">Main DB</span>
+							<span
+								className={cx(
+									"font-mono text-[10.5px]",
+									health?.mainConnected ? "text-emerald-300" : "text-rose-300",
+								)}
+							>
+								{health?.mainConnected ? "Connected" : "Unreachable"}
+							</span>
+						</div>
+						<p className="mt-1 truncate font-mono text-[11px] text-zinc-500">
+							{health ? `${health.mainHost}:${health.mainPort}` : "—"}
+						</p>
+					</div>
+
+					<div className="rounded-xl border border-white/[0.06] bg-[#090a0f] p-3">
+						<div className="flex items-center justify-between text-[11px]">
+							<span className="font-medium text-zinc-300">
+								Backup DB ({health?.backupSource ?? "none"})
+							</span>
+							<span className="font-mono text-[10.5px] text-zinc-400">
+								{health?.lastBackupSyncAt
+									? `synced ${formatRelative(health.lastBackupSyncAt)}`
+									: health?.backupConfigured
+										? "pending sync"
+										: "not set"}
+							</span>
+						</div>
+						<p className="mt-1 truncate font-mono text-[11px] text-zinc-500">
+							{health?.backupHost
+								? `${health.backupHost}:${health.backupPort}`
+								: "Set BACKUP_POSTGRES_URL in .env or paste below"}
+						</p>
+						{health?.lastBackupSyncError ? (
+							<p className="mt-1 font-mono text-[10.5px] text-rose-300">
+								Sync error: {health.lastBackupSyncError}
+							</p>
+						) : null}
+					</div>
+				</div>
+
+				<div className="mt-4 flex flex-col gap-2.5 sm:flex-row">
+					<Input
+						type="password"
+						autoComplete="new-password"
+						placeholder="postgres://user:pass@tcp-host:port/dbname"
+						value={backupUrl}
+						onChange={(event) => {
+							setBackupUrl(event.target.value);
+							setTcpResult(null);
+						}}
+						spellCheck={false}
+						className="flex-1 font-mono text-xs"
+					/>
+					<div className="flex shrink-0 gap-2">
+						<Button
+							type="button"
+							variant="secondary"
+							busy={testingTcp}
+							disabled={!backupUrl.trim()}
+							onClick={() => void testTcp()}
+						>
+							Test TCP URL
+						</Button>
+						<Button
+							type="button"
+							variant="gradient"
+							busy={savingBackup}
+							disabled={!backupUrl.trim()}
+							onClick={() => void saveBackup()}
+						>
+							Save Backup DB
+						</Button>
+					</div>
+				</div>
+
+				{tcpResult ? (
+					<div
+						className={cx(
+							"mt-2.5 rounded-xl border px-3.5 py-2 font-mono text-[11px]",
+							tcpResult.ok
+								? "border-emerald-400/25 bg-emerald-400/[0.07] text-emerald-200"
+								: "border-rose-500/25 bg-rose-500/[0.07] text-rose-200",
+						)}
+					>
+						{tcpResult.ok
+							? `TCP OK (${tcpResult.host}:${tcpResult.port}) · ${tcpResult.version ?? "PostgreSQL"} · ${tcpResult.latencyMs} ms`
+							: `TCP Error (${tcpResult.host}:${tcpResult.port}): ${tcpResult.error}`}
+					</div>
+				) : null}
+			</section>
 		</div>
 	);
 };

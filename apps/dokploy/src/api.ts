@@ -14,6 +14,7 @@ import type {
 	ServerNode,
 	SessionInfo,
 	SshKeyPair,
+	TcpDbTestResult,
 	UpdateBotInput,
 	UpgradeAllResult,
 } from "./types";
@@ -81,6 +82,27 @@ export const api = {
 	deleteServer: (id: string) =>
 		request<{ ok: true }>(`/servers/${id}`, { method: "DELETE" }),
 	dbHealth: () => request<DatabaseHealth>("/db/health"),
+	testBackupDb: (url: string) =>
+		request<TcpDbTestResult>("/db/backup/test", {
+			method: "POST",
+			body: JSON.stringify({ url }),
+		}),
+	saveBackupDb: (url: string) =>
+		request<DatabaseHealth>("/db/backup", {
+			method: "POST",
+			body: JSON.stringify({ url }),
+		}),
+	removeBackupDb: () =>
+		request<DatabaseHealth>("/db/backup", { method: "DELETE" }),
+	syncBackupDb: () =>
+		request<{ synced: boolean; error: string | null }>("/db/backup/sync", {
+			method: "POST",
+		}),
+	switchDbTarget: (target: "main" | "backup") =>
+		request<DatabaseHealth>("/db/failover", {
+			method: "POST",
+			body: JSON.stringify({ target }),
+		}),
 	security: () => request<SecurityStatus>("/security"),
 	generateSshKey: () =>
 		request<SshKeyPair>("/ssh/keypair", { method: "POST" }),

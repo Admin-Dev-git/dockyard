@@ -150,6 +150,19 @@ export type DatabaseHealth = {
 	latencyMs: number | null;
 	host: string;
 	port: number;
+	activeTarget: "main" | "backup";
+	mainHost: string;
+	mainPort: number;
+	mainConnected: boolean;
+	backupConfigured: boolean;
+	backupSource: "env" | "ui" | "none";
+	backupHost: string | null;
+	backupPort: number | null;
+	backupConnected: boolean;
+	lastFailoverAt: string | null;
+	lastFailoverReason: string | null;
+	lastBackupSyncAt: string | null;
+	lastBackupSyncError: string | null;
 	databaseName: string | null;
 	serverVersion: string | null;
 	uptimeSeconds: number | null;
@@ -166,6 +179,15 @@ export type DatabaseHealth = {
 		error: number;
 		encryptedRows: number;
 	};
+	error: string | null;
+};
+
+export type TcpDbTestResult = {
+	ok: boolean;
+	latencyMs: number | null;
+	host: string;
+	port: number;
+	version: string | null;
 	error: string | null;
 };
 

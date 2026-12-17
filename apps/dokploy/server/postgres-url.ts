@@ -21,6 +21,14 @@ const stripQuotes = (raw: string) => {
 	return trimmed;
 };
 
+const encodeCredential = (raw: string) => {
+	try {
+		return encodeURIComponent(decodeURIComponent(raw));
+	} catch {
+		return encodeURIComponent(raw);
+	}
+};
+
 /**
  * Normalizes a PostgreSQL TCP URL pasted from .env or managed DB dashboards
  * (supports tcp://, postgresql://, quotes, unencoded password symbols, and strips
@@ -49,26 +57,23 @@ export const sanitizePostgresUrl = (raw: string): string => {
 		text = `postgres://${text}`;
 	}
 
+	// Parse credentials from the LAST @ before host[:port][/db][?query] so unencoded @, #, :, / in passwords work
+	const fullMatch = text.match(
+		/^(postgres:\/\/)([^:@]+):(.+)@(\[[0-9a-fA-F:]+\]|[^/@:?#]+(?::\d+)?)(?:\/([^?#]*))?(?:\?(.*))?$/i,
+	);
+	if (fullMatch) {
+		const [, scheme, user, pass, hostPort, dbName = "", rawQuery = ""] =
+			fullMatch;
+		if (scheme && user && pass !== undefined && hostPort) {
+			text = `${scheme}${encodeCredential(user)}:${encodeCredential(pass)}@${hostPort}/${dbName}${rawQuery ? `?${rawQuery}` : ""}`;
+		}
+	}
+
 	let parsed: URL;
 	try {
 		parsed = new URL(text);
 	} catch {
-		// Re-encode credentials if password contains unencoded @, #, :, /, %
-		const match = text.match(/^([a-z0-9+.-]+:\/\/)([^@]+)@([^/]+)(\/.*)?$/i);
-		if (!match) return text;
-		const [, scheme, creds, hostPart, rest = ""] = match;
-		if (!scheme || !creds || !hostPart) return text;
-		const colonIdx = creds.indexOf(":");
-		const encodedCreds =
-			colonIdx === -1
-				? encodeURIComponent(creds)
-				: `${encodeURIComponent(creds.slice(0, colonIdx))}:${encodeURIComponent(creds.slice(colonIdx + 1))}`;
-		const candidate = `${scheme}${encodedCreds}@${hostPart}${rest}`;
-		try {
-			parsed = new URL(candidate);
-		} catch {
-			return text;
-		}
+		return text;
 	}
 
 	if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {

@@ -26,7 +26,7 @@ const createPgClient = (rawUrl: string, max = 5): PgClient => {
 	return postgres(rawUrl, {
 		max,
 		prepare: false,
-		connect_timeout: 10,
+		connect_timeout: 25,
 		idle_timeout: 30,
 		...(ssl !== "prefer" ? { ssl } : { ssl: "prefer" as const }),
 		onnotice: () => {},
@@ -282,6 +282,8 @@ export const sql = Object.assign(
 export async function waitForDatabase(attempts = 30): Promise<void> {
 	if (!primarySql) throw new Error("PostgreSQL URL is not configured");
 
+	const redact = createRedactor();
+	const endpoint = safeDbEndpoint(env.postgresUrl);
 	const mainTryLimit = backupSql ? Math.min(5, attempts) : attempts;
 	for (let attempt = 1; attempt <= attempts; attempt++) {
 		try {
@@ -289,16 +291,14 @@ export async function waitForDatabase(attempts = 30): Promise<void> {
 			activeTarget = "main";
 			return;
 		} catch (error) {
+			const reason = redact(
+				error instanceof Error ? error.message : String(error ?? "Unknown error"),
+			);
 			if (backupSql && attempt >= mainTryLimit) {
 				try {
 					await backupSql`select 1`;
-					const redact = createRedactor();
 					lastFailoverAt = new Date().toISOString();
-					lastFailoverReason = redact(
-						error instanceof Error
-							? error.message
-							: "Main database did not respond",
-					);
+					lastFailoverReason = reason;
 					activeTarget = "backup";
 					console.warn(
 						`[dockyard] main Postgres unreachable (${lastFailoverReason}); starting on backup Postgres`,
@@ -309,8 +309,10 @@ export async function waitForDatabase(attempts = 30): Promise<void> {
 				}
 			}
 			if (attempt === attempts) throw error;
-			if (attempt === 1) {
-				console.log("[dockyard] waiting for Postgres...");
+			if (attempt === 1 || attempt % 3 === 0) {
+				console.log(
+					`[dockyard] waiting for Postgres (${endpoint.host}:${endpoint.port}, attempt ${attempt}/${attempts}): ${reason}`,
+				);
 			}
 			await sleep(2000);
 		}

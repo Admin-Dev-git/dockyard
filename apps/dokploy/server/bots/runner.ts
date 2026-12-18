@@ -3,10 +3,20 @@ import { existsSync, readFileSync } from "node:fs";
 import { chmod, copyFile, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { env } from "../env";
+import { HttpError } from "../http";
 import * as serverStore from "../servers/store";
 import { killExecsForBot } from "./exec";
 import {
+	findBotProcesses,
+	killBotProcesses,
+	sumProcessMemoryBytes,
+	trackBotPgid,
+} from "./process-cleanup";
+import {
 	getRemoteTelemetry,
+	remoteCleanupWorkspace,
+	remoteExportFiles,
+	remotePrepareSource,
 	remoteRemoveBot,
 	remoteRestartBot,
 	remoteStartBot,
@@ -31,9 +41,14 @@ import {
 	shredAndRemoveDir,
 	shredFile,
 } from "./secrets";
-import { botAppDir, botRoot } from "./source";
+import {
+	botAppDir,
+	botRoot,
+	exportWorkspaceFiles,
+	prepareSource,
+} from "./source";
 import * as store from "./store";
-import { type Bot, DEFAULT_ENTRYPOINT } from "./types";
+import { type Bot, DEFAULT_ENTRYPOINT, type SourceInput } from "./types";
 
 type Session = {
 	child: ChildProcess | null;
@@ -41,6 +56,8 @@ type Session = {
 	stopping: boolean;
 	starting: boolean;
 	shutdown: boolean;
+	background: boolean;
+	backgroundPids: number[];
 	spawnedAt: number | null;
 	consecutiveFailures: number;
 };
@@ -105,6 +122,19 @@ export const enrichBotWithTelemetry = (
 	}
 	const session = sessions.get(bot.id);
 	const pending = pendingRestarts.get(bot.id);
+	if (session?.background) {
+		const alive = findBotProcesses(botRoot(bot.id), bot.id);
+		session.backgroundPids = alive;
+		const pid = alive[0] ?? null;
+		return {
+			...bot,
+			status: alive.length > 0 ? ("running" as const) : bot.status,
+			serverName: null,
+			pid,
+			memoryBytes: pid ? sumProcessMemoryBytes(alive) : null,
+			autoRestartAt: pending?.at ?? null,
+		};
+	}
 	const pid = session?.child?.pid ?? null;
 	return {
 		...bot,
@@ -163,6 +193,7 @@ export const buildEnvironment = (botId: string, envText: string) => {
 		if (value) environment[key] = value;
 	}
 	environment.HOME = botRoot(botId);
+	environment.DOCKYARD_SERVICE_ID = botId;
 	environment.NODE_ENV = "production";
 	environment.PYTHONUNBUFFERED = "1";
 	environment.PYTHONDONTWRITEBYTECODE = "1";
@@ -520,6 +551,7 @@ const launch = async (bot: Bot, session: Session) => {
 			stdio: ["ignore", "pipe", "pipe"],
 			detached: true,
 		});
+		trackBotPgid(bot.id, child.pid);
 		session.child = child;
 		session.current = child;
 
@@ -570,6 +602,29 @@ const launch = async (bot: Bot, session: Session) => {
 				`process exited (${signal ? `signal ${signal}` : `code ${code}`})`,
 			);
 			if (sessions.get(bot.id) === session) {
+				const bgPids =
+					!session.stopping &&
+					!session.shutdown &&
+					!isBotDeleting(bot.id) &&
+					code === 0
+						? findBotProcesses(botRoot(bot.id), bot.id)
+						: [];
+				if (bgPids.length > 0) {
+					session.background = true;
+					session.backgroundPids = bgPids;
+					void appendSystemLog(
+						bot.id,
+						`wrapper exited (code 0); monitoring background process(es) pid ${bgPids.join(", ")}`,
+					);
+					if (!isBotDeleting(bot.id)) {
+						void store.updateBotStatus(bot.id, {
+							status: "running",
+							last_error: null,
+							exit_code: null,
+						});
+					}
+					return;
+				}
 				sessions.delete(bot.id);
 				void shredRuntimeEnv(bot.id);
 				if (!isBotDeleting(bot.id)) {
@@ -620,7 +675,15 @@ export const startBot = async (bot: Bot, consecutiveFailures = 0) => {
 	if (isBotDeleting(bot.id)) return;
 	clearPendingRestart(bot.id);
 	const existing = sessions.get(bot.id);
-	if (existing && (existing.child || existing.starting)) return;
+	if (
+		existing &&
+		(existing.child ||
+			existing.starting ||
+			(existing.background &&
+				findBotProcesses(botRoot(bot.id), bot.id).length > 0))
+	) {
+		return;
+	}
 
 	const session: Session = {
 		child: null,
@@ -628,6 +691,8 @@ export const startBot = async (bot: Bot, consecutiveFailures = 0) => {
 		stopping: false,
 		starting: true,
 		shutdown: false,
+		background: false,
+		backgroundPids: [],
 		spawnedAt: null,
 		consecutiveFailures,
 	};
@@ -706,6 +771,8 @@ export const stopBot = async (id: string) => {
 		}
 	}
 
+	await killBotProcesses(botRoot(id), id);
+	sessions.delete(id);
 	await shredRuntimeEnv(id).catch(() => {});
 
 	if (!isBotDeleting(id)) {
@@ -800,9 +867,9 @@ export const sweepOrphanedBotDirs = async () => {
 		for (const entry of entries) {
 			if (!entry.isDirectory()) continue;
 			if (!validIds.has(entry.name)) {
-				await shredAndRemoveDir(path.join(env.botsDir, entry.name)).catch(
-					() => {},
-				);
+				const dir = path.join(env.botsDir, entry.name);
+				await killBotProcesses(dir, entry.name).catch(() => {});
+				await shredAndRemoveDir(dir).catch(() => {});
 			}
 		}
 	} catch (error) {
@@ -842,6 +909,145 @@ export const stopAllBots = async () => {
 	await sleep(1500);
 	for (const [id, session] of running) {
 		if (session.current) signalChild(session.current, "SIGKILL");
+		await killBotProcesses(botRoot(id), id);
 		await shredRuntimeEnv(id).catch(() => {});
 	}
+};
+
+export const startLocalMonitorLoop = () => {
+	const reconcile = async () => {
+		try {
+			const bots = await store.listBots();
+			for (const bot of bots) {
+				if (bot.serverId || isBotDeleting(bot.id)) continue;
+				const session = sessions.get(bot.id);
+				if (session?.background) {
+					const alive = findBotProcesses(botRoot(bot.id), bot.id);
+					if (alive.length > 0) {
+						session.backgroundPids = alive;
+						if (bot.status !== "running") {
+							await store.updateBotStatus(bot.id, {
+								status: "running",
+								last_error: null,
+								exit_code: null,
+							});
+						}
+					} else {
+						sessions.delete(bot.id);
+						await shredRuntimeEnv(bot.id).catch(() => {});
+						void appendSystemLog(bot.id, "background process(es) exited");
+						if (!session.stopping && !session.shutdown) {
+							await store.updateBotStatus(
+								bot.id,
+								finalStatus(session, 0, null),
+							);
+							await scheduleAutoRestart(bot.id, 0, session);
+						}
+					}
+					continue;
+				}
+				if (!session && (bot.status === "stopped" || bot.status === "error")) {
+					const alive = findBotProcesses(botRoot(bot.id), bot.id);
+					if (alive.length > 0) {
+						sessions.set(bot.id, {
+							child: null,
+							current: null,
+							stopping: false,
+							starting: false,
+							shutdown: false,
+							background: true,
+							backgroundPids: alive,
+							spawnedAt: Date.now(),
+							consecutiveFailures: 0,
+						});
+						await store.updateBotStatus(bot.id, {
+							status: "running",
+							desired_state: "running",
+							last_error: null,
+							exit_code: null,
+							started_at: bot.startedAt ? new Date(bot.startedAt) : new Date(),
+						});
+					}
+				}
+			}
+		} catch {
+			// transient DB error handled cleanly
+		}
+	};
+
+	const timer = setInterval(() => {
+		void reconcile();
+	}, 3000);
+	timer.unref();
+	return () => clearInterval(timer);
+};
+
+export const moveBot = async (
+	bot: Bot,
+	targetServerId: string | null,
+): Promise<Bot> => {
+	const currentServerId = bot.serverId ?? null;
+	const nextServerId = targetServerId ? targetServerId.trim() : null;
+	if (currentServerId === nextServerId) {
+		throw new HttpError(400, "Service is already on this server");
+	}
+	if (nextServerId) {
+		const targetServer = await serverStore.getServer(nextServerId);
+		if (!targetServer) {
+			throw new HttpError(404, "Target server not found");
+		}
+		if (targetServer.status !== "online") {
+			throw new HttpError(
+				502,
+				`Target server "${targetServer.name}" is currently ${targetServer.status}`,
+			);
+		}
+	}
+
+	const wasRunning =
+		bot.status === "running" ||
+		bot.status === "starting" ||
+		bot.desiredState === "running";
+
+	await stopBot(bot.id);
+
+	let sourceInput: SourceInput;
+	if (bot.sourceType === "git" && bot.gitUrl) {
+		const secrets = await store.getBotSecrets(bot.id);
+		sourceInput = {
+			type: "git",
+			url: bot.gitUrl,
+			branch: bot.gitBranch ?? undefined,
+			sshKey: secrets.sshKey ?? undefined,
+			token: secrets.gitToken ?? undefined,
+		};
+	} else {
+		const files = currentServerId
+			? await remoteExportFiles(currentServerId, bot.id)
+			: await exportWorkspaceFiles(botAppDir(bot.id));
+		sourceInput = { type: "files", files };
+	}
+
+	if (nextServerId) {
+		await remotePrepareSource(nextServerId, bot.id, sourceInput, bot.runtime);
+	} else {
+		await prepareSource(bot.id, sourceInput, bot.runtime);
+	}
+
+	const updated = await store.updateBotServer(bot.id, nextServerId);
+	if (!updated) throw new HttpError(404, "Service not found");
+
+	if (currentServerId) {
+		await remoteCleanupWorkspace(currentServerId, bot.id);
+	} else {
+		invalidateRedactor(bot.id);
+		await shredAndRemoveDir(botRoot(bot.id)).catch(() => {});
+	}
+
+	if (wasRunning) {
+		await startBot(updated);
+	}
+
+	const fresh = await store.getBot(bot.id);
+	return enrichSingleBotWithTelemetry(fresh ?? updated);
 };

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { HttpError } from "../http";
 import { appendSystemLog, getRedactor, isBotDeleting } from "./log";
+import { trackBotPgid } from "./process-cleanup";
 import { buildEnvironment } from "./runner";
 import { botAppDir } from "./source";
 import { getBotEnvText } from "./store";
@@ -76,6 +77,7 @@ export const execInBot = async (
 		stdio: ["ignore", "pipe", "pipe"],
 		detached: true,
 	});
+	trackBotPgid(bot.id, child.pid);
 
 	let set = activeExecs.get(bot.id);
 	if (!set) {

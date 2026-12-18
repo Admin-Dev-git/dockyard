@@ -898,6 +898,7 @@ export const Dashboard = ({
 							<BotPanel
 								key={selected.id}
 								bot={selected}
+								servers={servers}
 								onClose={() => setSelectedId(null)}
 								onChanged={updateBot}
 								onRemoved={(id) => {

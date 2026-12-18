@@ -196,6 +196,22 @@ export const updateBotFromUpgrade = async (
 	`;
 };
 
+export const updateBotServer = async (id: string, serverId: string | null) => {
+	const [row] = await sql<BotRow[]>`
+		update bots set
+			server_id = ${serverId},
+			status = 'stopped',
+			desired_state = 'stopped',
+			exit_code = null,
+			last_error = null,
+			started_at = null,
+			updated_at = now()
+		where id = ${id}
+		returning *
+	`;
+	return row ? toBot(row) : null;
+};
+
 export const deleteBotRow = async (id: string) => {
 	await sql`delete from bots where id = ${id}`;
 };

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
+	ArrowLeftRight,
 	ArrowUpCircle,
 	Check,
 	Copy,
@@ -11,6 +12,7 @@ import {
 	Play,
 	RotateCw,
 	Search,
+	Server,
 	ShieldCheck,
 	Square,
 	Terminal,
@@ -19,7 +21,7 @@ import {
 	X,
 } from "lucide-react";
 import { api, ApiError } from "../api";
-import type { Bot, RestartPolicy } from "../types";
+import type { Bot, RestartPolicy, ServerNode } from "../types";
 import {
 	cx,
 	formatBytes,
@@ -84,11 +86,13 @@ const repoLabel = (url: string | null) => {
 
 export const BotPanel = ({
 	bot,
+	servers,
 	onClose,
 	onChanged,
 	onRemoved,
 }: {
 	bot: Bot;
+	servers: ServerNode[];
 	onClose: () => void;
 	onChanged: (bot: Bot) => void;
 	onRemoved: (id: string) => void;
@@ -121,6 +125,12 @@ export const BotPanel = ({
 	const [savingSettings, setSavingSettings] = useState(false);
 	const [settingsSaved, setSettingsSaved] = useState(false);
 	const [settingsError, setSettingsError] = useState<string | null>(null);
+	const [targetServerId, setTargetServerId] = useState<string>(
+		bot.serverId ?? "",
+	);
+	const [movingServer, setMovingServer] = useState(false);
+	const [moveNotice, setMoveNotice] = useState<string | null>(null);
+	const [moveError, setMoveError] = useState<string | null>(null);
 
 	useEffect(() => {
 		setEditName(bot.name);
@@ -129,6 +139,7 @@ export const BotPanel = ({
 		setEditBranch(bot.gitBranch ?? "");
 		setEditPolicy(bot.restartPolicy);
 		setEditSyncEnv(bot.syncEnvFile);
+		setTargetServerId(bot.serverId ?? "");
 	}, [
 		bot.id,
 		bot.name,
@@ -137,7 +148,32 @@ export const BotPanel = ({
 		bot.gitBranch,
 		bot.restartPolicy,
 		bot.syncEnvFile,
+		bot.serverId,
 	]);
+
+	const moveServer = async () => {
+		const nextId = targetServerId || null;
+		const currentId = bot.serverId ?? null;
+		if (nextId === currentId || movingServer) return;
+		setMovingServer(true);
+		setMoveError(null);
+		setMoveNotice(null);
+		try {
+			const moved = await api.moveBot(bot.id, nextId);
+			onChanged(moved);
+			setMoveNotice(
+				`Moved to ${moved.serverName ?? "Primary Server (Local)"}.`,
+			);
+		} catch (cause) {
+			setMoveError(
+				cause instanceof ApiError
+					? cause.message
+					: "Could not move service to selected server",
+			);
+		} finally {
+			setMovingServer(false);
+		}
+	};
 
 	const meta = STATUS_META[bot.status] ?? STATUS_META.stopped;
 	const canStart = bot.status === "stopped" || bot.status === "error";
@@ -613,6 +649,67 @@ export const BotPanel = ({
 								</div>
 							</form>
 
+							{/* Move Service to Another Server */}
+							<div className="rounded-xl border border-white/[0.08] bg-[#0d0e14] p-4">
+								<div className="flex items-center gap-2">
+									<Server className="size-4 text-sky-300" />
+									<h3 className="text-[13px] font-semibold text-zinc-100">
+										Move to Another Server
+									</h3>
+								</div>
+								<p className="mt-1 text-[11.5px] leading-relaxed text-zinc-500">
+									Transfers your source code and encrypted vault variables to
+									another node, removes the old server copy, and restarts
+									automatically if currently running.
+								</p>
+								<div className="mt-3 flex flex-col gap-2.5 sm:flex-row">
+									<select
+										value={targetServerId}
+										onChange={(event) => {
+											setTargetServerId(event.target.value);
+											setMoveError(null);
+											setMoveNotice(null);
+										}}
+										className="h-9 flex-1 rounded-lg border border-white/[0.09] bg-[#090a0f] px-3 text-xs text-zinc-100 focus:border-violet-400/60 focus:outline-none"
+									>
+										<option value="">
+											Primary Server (Local)
+											{!bot.serverId ? " (current)" : ""}
+										</option>
+										{servers.map((srv) => (
+											<option
+												key={srv.id}
+												value={srv.id}
+												disabled={srv.id !== bot.serverId && srv.status !== "online"}
+											>
+												{srv.name} ({srv.status})
+												{srv.id === bot.serverId ? " (current)" : ""}
+											</option>
+										))}
+									</select>
+									<Button
+										type="button"
+										variant="primary"
+										busy={movingServer}
+										disabled={(targetServerId || null) === (bot.serverId ?? null)}
+										onClick={() => void moveServer()}
+									>
+										<ArrowLeftRight className="size-3.5" />
+										{movingServer ? "Moving…" : "Move Service"}
+									</Button>
+								</div>
+								{moveError ? (
+									<div className="mt-2.5">
+										<ErrorNote>{moveError}</ErrorNote>
+									</div>
+								) : null}
+								{moveNotice ? (
+									<p className="mt-2.5 flex items-center gap-1.5 text-[11.5px] text-emerald-300">
+										<Check className="size-3.5" /> {moveNotice}
+									</p>
+								) : null}
+							</div>
+
 							<div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.05] p-4">
 								<h3 className="text-[13px] font-semibold text-rose-200">
 									Danger Zone — Secure Shred & Delete
@@ -682,8 +779,19 @@ export const BotPanel = ({
 								<SectionLabel>Service Details</SectionLabel>
 								<dl className="mt-2 overflow-hidden rounded-xl border border-white/[0.07] bg-[#0d0e14]">
 									<Row label="Server">
-										<span className="font-medium text-sky-200">
-											{bot.serverName ?? "Primary Server (Local)"}
+										<span className="inline-flex items-center gap-2">
+											<span className="font-medium text-sky-200">
+												{bot.serverName ?? "Primary Server (Local)"}
+											</span>
+											{servers.length > 0 ? (
+												<button
+													type="button"
+													onClick={() => setTab("settings")}
+													className="rounded border border-white/[0.08] bg-white/[0.04] px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 transition-colors hover:border-sky-400/35 hover:text-sky-200"
+												>
+													Move
+												</button>
+											) : null}
 										</span>
 									</Row>
 									<Row label="Runtime">{RUNTIME_META[bot.runtime].label}</Row>

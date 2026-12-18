@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
 	chmod,
 	mkdir,
@@ -670,4 +671,79 @@ export const prepareSource = async (
 	}
 	const detection = await detectStartup(directory, runtime);
 	return { branch: null, ...detection };
+};
+
+const SKIP_EXPORT_DIRS = new Set([
+	".git",
+	"node_modules",
+	".venv",
+	"venv",
+	"__pycache__",
+]);
+
+const SKIP_EXPORT_FILES = new Set([
+	".env",
+	".dockyard-bot",
+	".dockyard-env-managed",
+	".dockyard-env.bak",
+]);
+
+/**
+ * Exports uploaded workspace source files (excluding generated dependencies,
+ * git internals, and ephemeral runtime secrets) for server-to-server moves.
+ */
+export const exportWorkspaceFiles = async (
+	directory: string,
+): Promise<
+	{ path: string; content: string; encoding: "utf8" | "base64" }[]
+> => {
+	if (!existsSync(directory)) {
+		throw new HttpError(404, "Service source directory is missing");
+	}
+	const out: { path: string; content: string; encoding: "utf8" | "base64" }[] =
+		[];
+	let totalBytes = 0;
+
+	const walk = async (dir: string, relBase: string) => {
+		const entries = await readdir(dir, { withFileTypes: true });
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) continue;
+			const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) {
+				if (SKIP_EXPORT_DIRS.has(entry.name)) continue;
+				await walk(full, rel);
+				continue;
+			}
+			if (!entry.isFile() || SKIP_EXPORT_FILES.has(entry.name)) continue;
+			const data = await readFile(full);
+			if (data.length > MAX_FILE_BYTES) {
+				throw new HttpError(
+					413,
+					`File "${rel}" exceeds 5 MB transfer limit`,
+				);
+			}
+			totalBytes += data.length;
+			if (totalBytes > MAX_TOTAL_BYTES) {
+				throw new HttpError(
+					413,
+					"Workspace exceeds 10 MB transfer limit",
+				);
+			}
+			out.push({
+				path: rel,
+				content: data.toString("base64"),
+				encoding: "base64",
+			});
+			if (out.length > MAX_FILES) {
+				throw new HttpError(
+					413,
+					`Workspace has more than ${MAX_FILES} files`,
+				);
+			}
+		}
+	};
+
+	await walk(directory, "");
+	return out;
 };

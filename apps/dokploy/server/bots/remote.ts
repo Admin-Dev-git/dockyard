@@ -311,6 +311,22 @@ export const remotePrepareSource = async (
 		{ action: "prepare", botId, body: { source, runtime } },
 	);
 
+export const remoteExportFiles = async (
+	serverId: string,
+	botId: string,
+): Promise<{ path: string; content: string; encoding: "utf8" | "base64" }[]> => {
+	const data = await agentJson<{
+		files: { path: string; content: string; encoding: "utf8" | "base64" }[];
+	}>(
+		serverId,
+		`/agent/bots/${botId}/export`,
+		{ method: "POST" },
+		120_000,
+		{ action: "export", botId },
+	);
+	return data.files;
+};
+
 const buildAgentPayload = async (bot: Bot) => {
 	const secrets = await store.getBotSecrets(bot.id);
 	return {
@@ -408,6 +424,22 @@ export const remoteUpgradeBot = async (bot: Bot): Promise<Bot> => {
 	const fresh = await store.getBot(bot.id);
 	if (!fresh) throw new HttpError(404, "Service not found");
 	return fresh;
+};
+
+export const remoteCleanupWorkspace = async (serverId: string, botId: string) => {
+	try {
+		await agentJson(
+			serverId,
+			`/agent/bots/${botId}`,
+			{ method: "DELETE" },
+			30_000,
+			{ action: "delete", botId },
+		);
+	} catch {
+		// best-effort cleanup if old worker is already offline
+	} finally {
+		clearRemoteTelemetry(botId);
+	}
 };
 
 export const remoteRemoveBot = async (bot: Bot) => {

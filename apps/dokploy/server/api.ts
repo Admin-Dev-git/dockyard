@@ -31,6 +31,7 @@ import {
 import {
 	enrichBotsWithTelemetry,
 	enrichSingleBotWithTelemetry,
+	moveBot,
 	removeBot,
 	restartAllRunningBots,
 	restartBot,
@@ -866,6 +867,17 @@ const route = async (
 				200,
 				await enrichSingleBotWithTelemetry(await upgradeBot(bot)),
 			);
+		}
+		if (
+			segments.length === 3 &&
+			segments[2] === "move" &&
+			method === "POST"
+		) {
+			const body = asRecord(await readJson(req, 16 * 1024));
+			const targetServerId = body.serverId
+				? String(body.serverId).trim()
+				: null;
+			return sendJson(res, 200, await moveBot(bot, targetServerId));
 		}
 		if (segments.length === 3 && segments[2] === "exec" && method === "POST") {
 			const body = asRecord(await readJson(req, 64 * 1024));

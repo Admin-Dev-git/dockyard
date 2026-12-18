@@ -27,6 +27,7 @@ const main = async () => {
 	let dbReady = false;
 	let stopSync: (() => void) | null = null;
 	let stopBackupSync: (() => void) | null = null;
+	let stopLocalMonitor: (() => void) | null = null;
 	let shuttingDown = false;
 
 	const initDatabase = async () => {
@@ -82,6 +83,7 @@ const main = async () => {
 		console.log("[dockyard] shutting down...");
 		stopSync?.();
 		stopBackupSync?.();
+		stopLocalMonitor?.();
 		server.close();
 		await stopAllBots().catch(() => {});
 		await sql.end({ timeout: 5 }).catch(() => {});
@@ -94,11 +96,13 @@ const main = async () => {
 	await dbReadyPromise;
 	if (shuttingDown) return;
 
-	const { resumeBots, sweepOrphanedBotDirs } = await import("./bots/runner");
+	const { resumeBots, startLocalMonitorLoop, sweepOrphanedBotDirs } =
+		await import("./bots/runner");
 	await sweepOrphanedBotDirs();
 	void resumeBots().catch((error) => {
 		console.error("[dockyard] resume bots failed:", error);
 	});
+	stopLocalMonitor = startLocalMonitorLoop();
 
 	const { startRemoteSyncLoop } = await import("./bots/remote");
 	stopSync = startRemoteSyncLoop();

@@ -18,6 +18,12 @@ import path from "node:path";
 import packageInfo from "../package.json";
 import { getNodeResources } from "./system";
 import {
+	findBotProcesses,
+	killBotProcesses,
+	sumProcessMemoryBytes,
+	trackBotPgid,
+} from "./bots/process-cleanup";
+import {
 	buildMergedDotenv,
 	createRedactor,
 	envEntriesToRecord,
@@ -32,6 +38,7 @@ import {
 	botRoot,
 	cloneRepo,
 	detectStartup,
+	exportWorkspaceFiles,
 	inspectRepo,
 	normalizeGitToken,
 	normalizeSshKey,
@@ -79,6 +86,8 @@ type AgentSession = {
 	stopping: boolean;
 	starting: boolean;
 	shutdown: boolean;
+	background: boolean;
+	backgroundPids: number[];
 	spawnedAt: number | null;
 	consecutiveFailures: number;
 };
@@ -93,6 +102,7 @@ export type ReverseJob = {
 	action:
 		| "inspect"
 		| "prepare"
+		| "export"
 		| "start"
 		| "stop"
 		| "restart"
@@ -293,6 +303,7 @@ const buildEnvironment = (id: string, envText: string) => {
 		if (value) environment[key] = value;
 	}
 	environment.HOME = botRoot(id);
+	environment.DOCKYARD_SERVICE_ID = id;
 	environment.NODE_ENV = "production";
 	environment.PYTHONUNBUFFERED = "1";
 	environment.PYTHONDONTWRITEBYTECODE = "1";
@@ -598,6 +609,7 @@ const launchBot = async (bot: AgentBotConfig, session: AgentSession) => {
 			stdio: ["ignore", "pipe", "pipe"],
 			detached: true,
 		});
+		trackBotPgid(bot.id, child.pid);
 		session.child = child;
 		session.current = child;
 
@@ -611,6 +623,7 @@ const launchBot = async (bot: AgentBotConfig, session: AgentSession) => {
 			bot.lastError = null;
 			bot.exitCode = null;
 			bot.startedAt = new Date().toISOString();
+			scheduleReverseSync();
 		});
 		child.on("error", (error) => {
 			if (session.current === child) session.current = null;
@@ -626,6 +639,7 @@ const launchBot = async (bot: AgentBotConfig, session: AgentSession) => {
 				bot.exitCode = null;
 				bot.startedAt = null;
 				scheduleAutoRestart(bot, 1, session);
+				scheduleReverseSync();
 			}
 		});
 		child.on("exit", (code, signal) => {
@@ -639,6 +653,27 @@ const launchBot = async (bot: AgentBotConfig, session: AgentSession) => {
 				`process exited (${signal ? `signal ${signal}` : `code ${code}`})`,
 			);
 			if (sessions.get(bot.id) === session) {
+				const bgPids =
+					!session.stopping &&
+					!session.shutdown &&
+					!deletingIds.has(bot.id) &&
+					code === 0
+						? findBotProcesses(botRoot(bot.id), bot.id)
+						: [];
+				if (bgPids.length > 0) {
+					session.background = true;
+					session.backgroundPids = bgPids;
+					bot.status = "running";
+					bot.exitCode = null;
+					bot.lastError = null;
+					bot.startedAt ??= new Date().toISOString();
+					void appendSystemLog(
+						bot.id,
+						`wrapper exited (code 0); monitoring background process(es) pid ${bgPids.join(", ")}`,
+					);
+					scheduleReverseSync();
+					return;
+				}
 				sessions.delete(bot.id);
 				void shredRuntimeEnv(bot.id);
 				const okExit = session.stopping || code === 0;
@@ -654,6 +689,7 @@ const launchBot = async (bot: AgentBotConfig, session: AgentSession) => {
 					bot.desiredState = "stopped";
 				}
 				scheduleAutoRestart(bot, code, session);
+				scheduleReverseSync();
 			}
 		});
 	} catch (error) {
@@ -690,7 +726,14 @@ const startAgentBot = async (
 	if (deletingIds.has(bot.id)) return;
 	clearPendingRestart(bot.id);
 	const existing = sessions.get(bot.id);
-	if (existing && (existing.child || existing.starting)) return;
+	if (
+		existing &&
+		(existing.child ||
+			existing.starting ||
+			(existing.background && findBotProcesses(botRoot(bot.id), bot.id).length > 0))
+	) {
+		return;
+	}
 
 	const session: AgentSession = {
 		child: null,
@@ -698,6 +741,8 @@ const startAgentBot = async (
 		stopping: false,
 		starting: true,
 		shutdown: false,
+		background: false,
+		backgroundPids: [],
 		spawnedAt: null,
 		consecutiveFailures,
 	};
@@ -763,6 +808,8 @@ const stopAgentBot = async (id: string) => {
 		}
 	}
 
+	await killBotProcesses(botRoot(id), id);
+	sessions.delete(id);
 	await shredRuntimeEnv(id).catch(() => {});
 	if (bot && !deletingIds.has(id)) {
 		bot.status = "stopped";
@@ -774,9 +821,107 @@ const stopAgentBot = async (id: string) => {
 	}
 };
 
+const reconcileBackgroundSessions = (): boolean => {
+	let changed = false;
+	for (const bot of bots.values()) {
+		if (deletingIds.has(bot.id)) continue;
+		const session = sessions.get(bot.id);
+		if (session?.background) {
+			const alive = findBotProcesses(botRoot(bot.id), bot.id);
+			if (alive.length > 0) {
+				session.backgroundPids = alive;
+				if (bot.status !== "running") changed = true;
+				bot.status = "running";
+				bot.lastError = null;
+				bot.exitCode = null;
+			} else {
+				sessions.delete(bot.id);
+				void shredRuntimeEnv(bot.id);
+				const wasStopping = session.stopping;
+				bot.status = "stopped";
+				bot.exitCode = 0;
+				bot.lastError = null;
+				bot.startedAt = null;
+				changed = true;
+				if (wasStopping && !session.shutdown) {
+					bot.desiredState = "stopped";
+				} else {
+					void appendSystemLog(bot.id, "background process(es) exited");
+					scheduleAutoRestart(bot, 0, session);
+				}
+			}
+			continue;
+		}
+		if (!session && (bot.status === "stopped" || bot.status === "error")) {
+			const alive = findBotProcesses(botRoot(bot.id), bot.id);
+			if (alive.length > 0) {
+				sessions.set(bot.id, {
+					child: null,
+					current: null,
+					stopping: false,
+					starting: false,
+					shutdown: false,
+					background: true,
+					backgroundPids: alive,
+					spawnedAt: Date.now(),
+					consecutiveFailures: 0,
+				});
+				bot.status = "running";
+				bot.desiredState = "running";
+				bot.lastError = null;
+				bot.exitCode = null;
+				bot.startedAt ??= new Date().toISOString();
+				changed = true;
+			}
+		}
+	}
+	return changed;
+};
+
+let reverseRegistered = false;
+let reverseSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+const scheduleReverseSync = () => {
+	if (!env.panelUrl || !reverseRegistered || reverseSyncTimer) return;
+	reverseSyncTimer = setTimeout(() => {
+		reverseSyncTimer = null;
+		const map: Record<string, ReturnType<typeof snapshotBot>> = {};
+		for (const b of bots.values()) map[b.id] = snapshotBot(b);
+		void fetch(`${env.panelUrl}/api/agent-link/register`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${env.agentToken}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({
+				...healthPayload(),
+				bots: map,
+			}),
+		}).catch(() => {});
+	}, 120);
+	reverseSyncTimer.unref();
+};
+
 const snapshotBot = (bot: AgentBotConfig) => {
 	const session = sessions.get(bot.id);
 	const pending = pendingRestarts.get(bot.id);
+	if (session?.background) {
+		const alive = findBotProcesses(botRoot(bot.id), bot.id);
+		session.backgroundPids = alive;
+		const pid = alive[0] ?? null;
+		return {
+			id: bot.id,
+			status: alive.length > 0 ? ("running" as const) : ("stopped" as const),
+			desiredState: bot.desiredState,
+			exitCode: bot.exitCode,
+			lastError: bot.lastError,
+			startedAt: bot.startedAt,
+			restartCount: bot.restartCount,
+			pid,
+			memoryBytes: pid ? sumProcessMemoryBytes(alive) : null,
+			autoRestartAt: pending?.at ?? null,
+		};
+	}
 	const pid = session?.child?.pid ?? null;
 	return {
 		id: bot.id,
@@ -793,6 +938,7 @@ const snapshotBot = (bot: AgentBotConfig) => {
 };
 
 const snapshotAllBots = () => {
+	reconcileBackgroundSessions();
 	const map: Record<string, ReturnType<typeof snapshotBot>> = {};
 	for (const bot of bots.values()) {
 		map[bot.id] = snapshotBot(bot);
@@ -957,8 +1103,10 @@ const handleDeleteAction = async (id: string) => {
 	try {
 		killExecsForBot(id);
 		await stopAgentBot(id);
+		await killBotProcesses(botRoot(id), id);
 		await flushLogs(id);
-		await shredRuntimeEnv(id).catch(() => {});
+		await killBotProcesses(botRoot(id), id);
+	await shredRuntimeEnv(id).catch(() => {});
 		await shredAndRemoveDir(botRoot(id));
 		bots.delete(id);
 	} finally {
@@ -1008,6 +1156,7 @@ const spawnExecWithSink = (
 		stdio: ["ignore", "pipe", "pipe"],
 		detached: true,
 	});
+	trackBotPgid(id, child.pid);
 
 	let set = activeExecs.get(id);
 	if (!set) {
@@ -1125,6 +1274,12 @@ const routeAgent = async (
 			if (!RUNTIMES.includes(runtime)) throw new HttpError(400, "Invalid runtime");
 			const source = body.source as SourceInput;
 			return sendJson(res, 200, await prepareSource(id, source, runtime));
+		}
+
+		if (segments.length === 3 && segments[2] === "export" && method === "POST") {
+			return sendJson(res, 200, {
+				files: await exportWorkspaceFiles(botAppDir(id)),
+			});
 		}
 
 		if (segments.length === 3 && segments[2] === "start" && method === "POST") {
@@ -1293,6 +1448,12 @@ const executeReverseJob = async (job: ReverseJob) => {
 			return;
 		}
 
+		if (job.action === "export") {
+			const data = { files: await exportWorkspaceFiles(botAppDir(id)) };
+			await reply({ jobId: job.jobId, ok: true, data });
+			return;
+		}
+
 		if (job.action === "start") {
 			const config = parseBotConfigFromBody(id, body);
 			bots.set(id, config);
@@ -1448,6 +1609,7 @@ const startReverseLinkLoop = (isStopped: () => boolean) => {
 						throw new Error(`Register failed (HTTP ${regRes.status})`);
 					}
 					registered = true;
+					reverseRegistered = true;
 					backoffMs = 1500;
 					console.log("[dockyard-agent] reverse link connected to panel");
 				}
@@ -1466,7 +1628,10 @@ const startReverseLinkLoop = (isStopped: () => boolean) => {
 					}),
 				});
 				if (!pollRes.ok) {
-					if (pollRes.status === 401) registered = false;
+					if (pollRes.status === 401) {
+						registered = false;
+						reverseRegistered = false;
+					}
 					throw new Error(`Poll failed (HTTP ${pollRes.status})`);
 				}
 				const payload = (await pollRes.json()) as { jobs?: ReverseJob[] };
@@ -1533,8 +1698,16 @@ export const startAgentServer = async () => {
 		startReverseLinkLoop(() => stopped);
 	}
 
+	const bgMonitor = setInterval(() => {
+		if (!stopped && reconcileBackgroundSessions()) {
+			scheduleReverseSync();
+		}
+	}, 3000);
+	bgMonitor.unref();
+
 	const shutdown = async () => {
 		stopped = true;
+		clearInterval(bgMonitor);
 		console.log("[dockyard-agent] shutting down...");
 		server.close();
 		for (const id of [...pendingRestarts.keys()]) clearPendingRestart(id);
@@ -1548,7 +1721,8 @@ export const startAgentServer = async () => {
 		await sleep(1500);
 		for (const [id, session] of running) {
 			if (session.current) signalChild(session.current, "SIGKILL");
-			await shredRuntimeEnv(id).catch(() => {});
+			await killBotProcesses(botRoot(id), id);
+	await shredRuntimeEnv(id).catch(() => {});
 		}
 		process.exit(0);
 	};

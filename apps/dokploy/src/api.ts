@@ -139,6 +139,11 @@ export const api = {
 	stopBot: (id: string) => request<Bot>(`/bots/${id}/stop`, { method: "POST" }),
 	restartBot: (id: string) =>
 		request<Bot>(`/bots/${id}/restart`, { method: "POST" }),
+	moveBot: (id: string, serverId: string | null) =>
+		request<Bot>(`/bots/${id}/move`, {
+			method: "POST",
+			body: JSON.stringify({ serverId }),
+		}),
 	deleteBot: (id: string) =>
 		request<{ ok: true }>(`/bots/${id}`, { method: "DELETE" }),
 	logs: (id: string, cursor: number) =>
